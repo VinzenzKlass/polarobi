@@ -31,35 +31,17 @@ fn checked<'a>(name: &str, chunks: &'a [ArrayRef], len: Option<usize>) -> PyResu
     Ok(chunks)
 }
 
-/// The values of primitive chunks as `U`, a type with the layout of `T::Native` for which
-/// `convert` is the identity on bits, so that a single chunk is borrowed in place. Several chunks
-/// are concatenated, converting each value.
-fn values<T, U>(chunks: &'_ [ArrayRef], convert: impl Fn(T::Native) -> U) -> Cow<'_, [U]>
+fn values<T, U>(chunks: &'_ [ArrayRef], view: impl Fn(&[T::Native]) -> &[U]) -> Cow<'_, [U]>
 where
     T: ArrowPrimitiveType,
     U: Copy,
 {
-    const {
-        assert!(size_of::<T::Native>() == size_of::<U>());
-        assert!(align_of::<T::Native>() == align_of::<U>());
-    }
     match chunks {
-        [one] => {
-            let v = one.as_primitive::<T>().values();
-            // SAFETY: `U` has the layout of `T::Native`, and the callers pair plain numbers for
-            // which every bit pattern is valid (`u32`/`i32`, `u8`/`i8`, `f64`/`f64`).
-            Cow::Borrowed(unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), v.len()) })
-        }
+        [one] => Cow::Borrowed(view(one.as_primitive::<T>().values())),
         _ => {
             let mut out = Vec::with_capacity(chunks.iter().map(|c| c.len()).sum());
             for chunk in chunks {
-                out.extend(
-                    chunk
-                        .as_primitive::<T>()
-                        .values()
-                        .iter()
-                        .map(|&x| convert(x)),
-                );
+                out.extend_from_slice(view(chunk.as_primitive::<T>().values()));
             }
             Cow::Owned(out)
         }
@@ -128,7 +110,7 @@ pub fn indices_of<'a>(
                     "column '{name}' exceeds the Gurobi index range"
                 )));
             }
-            Ok(values::<UInt32Type, c_int>(chunks, |x| x as c_int))
+            Ok(unsigned_indices(chunks))
         }
         dt => Err(type_error(name, dt, "Int32 or UInt32")),
     }
@@ -143,6 +125,13 @@ pub fn chars<'a>(
     chars_of(name, dtype(col), col.chunks(), len)
 }
 
+fn unsigned_indices(chunks: &[ArrayRef]) -> Cow<'_, [c_int]> {
+    values::<UInt32Type, i32>(chunks, |v| {
+        // SAFETY: u32 and i32 share layout and accept every bit pattern.
+        unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), v.len()) }
+    })
+}
+
 fn chars_of<'a>(
     name: &str,
     dtype: &DataType,
@@ -151,7 +140,10 @@ fn chars_of<'a>(
 ) -> PyResult<Cow<'a, [c_char]>> {
     let chunks = checked(name, chunks, len)?;
     match dtype {
-        DataType::UInt8 => Ok(values::<UInt8Type, c_char>(chunks, |x| x as c_char)),
+        DataType::UInt8 => Ok(values::<UInt8Type, c_char>(chunks, |v| {
+            // SAFETY: c_char is i8 or u8, both valid for every byte.
+            unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), v.len()) }
+        })),
         dt => Err(type_error(name, dt, "UInt8")),
     }
 }
@@ -323,6 +315,23 @@ impl<'a> Lists<'a> {
 
     pub fn indices(&self) -> PyResult<Cow<'_, [c_int]>> {
         indices_of(self.name, self.item, &self.items, Some(self.nnz))
+    }
+
+    pub(crate) fn indices_for_validation(&self) -> PyResult<Cow<'_, [c_int]>> {
+        // Constraint validation computes the signed minimum anyway. A negative
+        // value in a reinterpreted UInt32 column signals overflow there.
+        if self.item == &DataType::UInt32 {
+            return Ok(unsigned_indices(checked(
+                self.name,
+                &self.items,
+                Some(self.nnz),
+            )?));
+        }
+        self.indices()
+    }
+
+    pub(crate) fn is_unsigned(&self) -> bool {
+        self.item == &DataType::UInt32
     }
 
     pub fn f64s(&self) -> PyResult<Cow<'_, [f64]>> {
@@ -561,6 +570,19 @@ mod tests {
     fn csr(lists: &Lists<'_>) -> (Vec<usize>, usize, Vec<c_int>) {
         let items = lists.indices().unwrap().into_owned();
         (lists.cbeg().to_vec(), lists.nnz(), items)
+    }
+
+    #[test]
+    fn constraint_validation_sees_unsigned_overflow() {
+        let chunks = arrays([large(rows(&[&[0]])), large(rows(&[&[u32::MAX]]))]);
+        let lists = read(&chunks).unwrap();
+        assert!(lists.indices().is_err());
+        assert!(lists.is_unsigned());
+        let indices = lists.indices_for_validation().unwrap();
+        assert_eq!(
+            crate::model::validate(lists.cbeg(), &indices, 10),
+            Err(crate::model::Invalid::Index(-1))
+        );
     }
 
     #[test]

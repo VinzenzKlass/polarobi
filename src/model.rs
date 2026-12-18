@@ -2,7 +2,6 @@
 //! also registers the handles of what it adds, created while Gurobi works; the Python layer keeps
 //! the rest of gurobipy's bookkeeping.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::{CString, c_char, c_int};
 use std::ptr;
@@ -35,14 +34,14 @@ fn c_int_len(name: &str, n: usize) -> PyResult<c_int> {
         .map_err(|_| PyValueError::new_err(format!("too many {name} for one call: {n}")))
 }
 
-fn opt_ptr<T: Clone>(values: &Option<Cow<'_, [T]>>) -> *const T {
-    values.as_deref().map_or(ptr::null(), <[T]>::as_ptr)
+fn opt_ptr<T>(values: Option<&[T]>) -> *const T {
+    values.map_or(ptr::null(), <[T]>::as_ptr)
 }
 
 /// The `char **` for an optional name column. The shadowed `names` stays alive, so the pointers
 /// are valid for the call that follows.
-fn name_ptrs<'a>(names: &'a Option<columns::CStrings<'_>>) -> Option<&'a [*const c_char]> {
-    names.as_ref().map(columns::CStrings::ptrs)
+fn name_ptrs<'a>(names: Option<&'a columns::CStrings<'_>>) -> Option<&'a [*const c_char]> {
+    names.map(columns::CStrings::ptrs)
 }
 
 #[pyfunction]
@@ -80,7 +79,7 @@ pub fn add_vars(
         .as_ref()
         .map(|c| columns::cstrings("names", c, Some(n)))
         .transpose()?;
-    let names = name_ptrs(&names);
+    let names = name_ptrs(names.as_ref());
     let n_vars = c_int_len("variables", n)?;
     let call = || unsafe {
         (api.addvars)(
@@ -90,10 +89,10 @@ pub fn add_vars(
             ptr::null(),
             ptr::null(),
             ptr::null(),
-            opt_ptr(&obj),
-            opt_ptr(&lb),
-            opt_ptr(&ub),
-            opt_ptr(&vtype),
+            opt_ptr(obj.as_deref()),
+            opt_ptr(lb.as_deref()),
+            opt_ptr(ub.as_deref()),
+            opt_ptr(vtype.as_deref()),
             names.map_or(ptr::null(), <[_]>::as_ptr),
         )
     };
@@ -132,7 +131,7 @@ pub fn add_constrs(
     }
     let n = vars.rows();
     let n_constrs = c_int_len("constraints", n)?;
-    let cind = vars.indices()?;
+    let cind = vars.indices_for_validation()?;
     let cval = coefs.f64s()?;
     let cbeg = vars.cbeg();
     let width = match validate(cbeg, &cind, n_vars) {
@@ -140,6 +139,11 @@ pub fn add_constrs(
         Err(Invalid::Offsets) => {
             return Err(PyValueError::new_err(
                 "list offsets must be non-decreasing and within the items",
+            ));
+        }
+        Err(Invalid::Index(bad)) if bad < 0 && vars.is_unsigned() => {
+            return Err(PyValueError::new_err(
+                "column 'vars' exceeds the Gurobi index range",
             ));
         }
         Err(Invalid::Index(bad)) => {
@@ -156,16 +160,13 @@ pub fn add_constrs(
         .as_ref()
         .map(|c| columns::cstrings("names", c, Some(n)))
         .transpose()?;
-    let names = name_ptrs(&names);
+    let names = name_ptrs(names.as_ref());
     // Merging repeats is pure Rust, so it runs with the Gurobi call, alongside handle creation.
     let call = || {
-        let (cbeg, cind, cval) = match merge_repeats(cbeg, &cind, &cval, width) {
-            Some((beg, ind, val)) => (Cow::Owned(beg), Cow::Owned(ind), Cow::Owned(val)),
-            None => (
-                Cow::Borrowed(cbeg),
-                Cow::Borrowed(&*cind),
-                Cow::Borrowed(&*cval),
-            ),
+        let merged = merge_repeats(cbeg, &cind, &cval, width);
+        let (cbeg, cind, cval) = match &merged {
+            Some(csr) => (&csr.offsets[..], &csr.indices[..], &csr.coefficients[..]),
+            None => (cbeg, &*cind, &*cval),
         };
         unsafe {
             (api.xaddconstrs)(
@@ -188,7 +189,28 @@ pub fn add_constrs(
     api.check(cmodel.py(), model, rc)
 }
 
-pub type Csr = (Vec<usize>, Vec<c_int>, Vec<f64>);
+#[derive(Debug, PartialEq)]
+pub struct Csr {
+    pub offsets: Vec<usize>,
+    pub indices: Vec<c_int>,
+    pub coefficients: Vec<f64>,
+}
+
+impl Csr {
+    fn prefix(cbeg: &[usize], cind: &[c_int], cval: &[f64], first: usize) -> Self {
+        let mut offsets = Vec::with_capacity(cbeg.len());
+        let mut indices = Vec::with_capacity(cind.len());
+        let mut coefficients = Vec::with_capacity(cval.len());
+        offsets.extend_from_slice(&cbeg[..first]);
+        indices.extend_from_slice(&cind[..cbeg[first]]);
+        coefficients.extend_from_slice(&cval[..cbeg[first]]);
+        Self {
+            offsets,
+            indices,
+            coefficients,
+        }
+    }
+}
 
 /// Why a CSR cannot go to Gurobi.
 #[derive(Debug, PartialEq)]
@@ -241,30 +263,26 @@ pub fn merge_repeats(cbeg: &[usize], cind: &[c_int], cval: &[f64], width: usize)
     // out of order, then saves the tables.
     let unordered = rows()
         .position(|(start, end)| cind[start..end].windows(2).any(|pair| pair[0] >= pair[1]))?;
+    let remaining = || rows().enumerate().skip(unordered);
     // Only the suffix needs duplicate checks. For sparse batches, bound scratch space by row size.
     let suffix = cind.len() - cbeg[unordered];
     // For larger batches hashing every term costs more than initializing the dense table
     // unless the referenced columns are very widely spread.
     if suffix < width / 16 && (suffix <= 1024 || suffix < width / 256) {
-        return merge_sparse(rows().enumerate().skip(unordered), cbeg, cind, cval);
+        return merge_sparse(remaining(), cbeg, cind, cval);
     }
     // `seen[v]` is the last row that used column `v`, offset by one so zero means none. The
     // table is as wide as the model, so it is kept to four bytes per column.
     let mut seen = vec![0u32; width];
-    let first = unordered
-        + rows()
-            .enumerate()
-            .skip(unordered)
-            .position(|(row, (start, end))| {
-                let row = row as u32 + 1;
-                cind[start..end]
-                    .iter()
-                    .any(|&v| std::mem::replace(&mut seen[v as usize], row) == row)
-            })?;
+    let (first, (first_start, first_end)) = remaining().find(|&(row, (start, end))| {
+        let row = row as u32 + 1;
+        cind[start..end]
+            .iter()
+            .any(|&v| std::mem::replace(&mut seen[v as usize], row) == row)
+    })?;
     // The rows before `first` have nothing to merge and are copied as they are. The table is
     // still valid for the rows after `first`, which the merge has not seen yet; only the entries
     // written for `first` itself are stale, since detection stopped partway through it.
-    let (first_start, first_end) = rows().nth(first).unwrap();
     for &v in &cind[first_start..first_end] {
         seen[v as usize] = 0;
     }
@@ -272,12 +290,12 @@ pub fn merge_repeats(cbeg: &[usize], cind: &[c_int], cval: &[f64], width: usize)
     // start: a merged row has at most `width` terms, and `width` fits `c_int`, so four bytes hold
     // it however many terms there are in all.
     let mut slot = vec![0u32; width];
-    let mut beg = Vec::with_capacity(cbeg.len());
-    beg.extend_from_slice(&cbeg[..first]);
-    let mut ind = Vec::with_capacity(cind.len());
-    ind.extend_from_slice(&cind[..first_start]);
-    let mut val = Vec::with_capacity(cval.len());
-    val.extend_from_slice(&cval[..first_start]);
+    let mut out = Csr::prefix(cbeg, cind, cval, first);
+    let Csr {
+        offsets: beg,
+        indices: ind,
+        coefficients: val,
+    } = &mut out;
     for (row, (start, end)) in rows().enumerate().skip(first) {
         let row = row as u32 + 1;
         let row_start = ind.len();
@@ -294,7 +312,7 @@ pub fn merge_repeats(cbeg: &[usize], cind: &[c_int], cval: &[f64], width: usize)
             }
         }
     }
-    Some((beg, ind, val))
+    Some(out)
 }
 
 /// Rows up to this long are checked for repeats by a linear scan of the row itself.
@@ -307,51 +325,46 @@ fn merge_sparse(
     cind: &[c_int],
     cval: &[f64],
 ) -> Option<Csr> {
-    let mut output: Option<Csr> = None;
     let mut slots = HashMap::new();
+    let mut merged: Option<Csr> = None;
     for (row, (start, end)) in rows {
         let long = end - start > SCAN_ROW_LEN;
         if long {
             slots.clear();
             slots.reserve(end - start);
         }
-        let first = match &mut output {
-            Some((beg, ind, _)) => {
-                beg.push(ind.len());
-                ind.len()
-            }
-            None => start,
-        };
-        for (i, &v) in cind.iter().enumerate().take(end).skip(start) {
-            let written = output
-                .as_ref()
-                .map_or(&cind[..i], |(_, ind, _)| ind.as_slice());
+        let base = merged.as_ref().map_or(start, |out| out.indices.len());
+        if let Some(out) = &mut merged {
+            out.offsets.push(base);
+        }
+        for i in start..end {
+            let v = cind[i];
+            let indices = merged.as_ref().map_or(&cind[..i], |out| &out.indices[..]);
             let at = if long {
-                *slots.entry(v).or_insert(written.len())
+                let pos = *slots.entry(v).or_insert(indices.len());
+                (pos < indices.len()).then_some(pos)
             } else {
-                written[first..]
+                indices[base..]
                     .iter()
                     .position(|&w| w == v)
-                    .map_or(written.len(), |p| first + p)
+                    .map(|p| base + p)
             };
-            if at < written.len() {
-                let (_, _, val) = output.get_or_insert_with(|| {
-                    let mut beg = Vec::with_capacity(cbeg.len());
-                    let mut ind = Vec::with_capacity(cind.len());
-                    let mut val = Vec::with_capacity(cval.len());
-                    beg.extend_from_slice(&cbeg[..=row]);
-                    ind.extend_from_slice(&cind[..i]);
-                    val.extend_from_slice(&cval[..i]);
-                    (beg, ind, val)
+            if let Some(at) = at {
+                let out = merged.get_or_insert_with(|| {
+                    let mut out = Csr::prefix(cbeg, cind, cval, row);
+                    out.offsets.push(start);
+                    out.indices.extend_from_slice(&cind[start..i]);
+                    out.coefficients.extend_from_slice(&cval[start..i]);
+                    out
                 });
-                val[at] += cval[i];
-            } else if let Some((_, ind, val)) = &mut output {
-                ind.push(v);
-                val.push(cval[i]);
+                out.coefficients[at] += cval[i];
+            } else if let Some(out) = &mut merged {
+                out.indices.push(v);
+                out.coefficients.push(cval[i]);
             }
         }
     }
-    output
+    merged
 }
 
 /// An Arrow array handed to Python through the Arrow PyCapsule interface, which polars imports
@@ -519,7 +532,15 @@ mod tests {
                 }
             }
         }
-        (beg, ind, val)
+        csr(beg, ind, val)
+    }
+
+    fn csr(offsets: Vec<usize>, indices: Vec<c_int>, coefficients: Vec<f64>) -> Csr {
+        Csr {
+            offsets,
+            indices,
+            coefficients,
+        }
     }
 
     #[test]
@@ -538,7 +559,7 @@ mod tests {
         assert_eq!(merge_repeats(&[0, 200], &cind, &vec![1.0; 400], 200), None);
         // An index equal to the one before it is a repeat, in a row otherwise in order.
         let merged = merge_repeats(&[0, 2], &[0, 1, 0, 2, 2], &[1.0, 2.0, 3.0, 4.0, 5.0], 3);
-        let want = (vec![0, 2], vec![0, 1, 0, 2], vec![1.0, 2.0, 3.0, 9.0]);
+        let want = csr(vec![0, 2], vec![0, 1, 0, 2], vec![1.0, 2.0, 3.0, 9.0]);
         assert_eq!(merged, Some(want));
         // Out of order without a repeat still finds none, by the tables or the scan.
         assert_eq!(merge_repeats(&[0, 2], &[1, 0, 2, 0], &[1.0; 4], 3), None);
@@ -553,7 +574,10 @@ mod tests {
         );
         assert_ne!((a + b) + c, a + (b + c));
         let merged = merge_repeats(&[0], &[1, 0, 1, 1], &[a, 7.0, b, c], 2);
-        assert_eq!(merged, Some((vec![0], vec![1, 0], vec![(a + b) + c, 7.0])));
+        assert_eq!(
+            merged,
+            Some(csr(vec![0], vec![1, 0], vec![(a + b) + c, 7.0]))
+        );
     }
 
     #[test]
@@ -570,13 +594,13 @@ mod tests {
         );
         assert_eq!(
             merged,
-            Some((vec![0, 0, 2], vec![big, 0, 7], vec![4.0, 2.0, 9.0]))
+            Some(csr(vec![0, 0, 2], vec![big, 0, 7], vec![4.0, 2.0, 9.0]))
         );
-        // Long rows reuse a sparse table, with independent slots for each row.
+        // Long sparse rows use row-local slots.
         let long: Vec<c_int> = (0..=SCAN_ROW_LEN as c_int).chain([0]).collect();
         let merged = merge_repeats(&[0], &long, &vec![1.0; long.len()], width).unwrap();
-        assert_eq!(merged.1.len(), SCAN_ROW_LEN + 1);
-        assert_eq!(merged.2[0], 2.0);
+        assert_eq!(merged.indices.len(), SCAN_ROW_LEN + 1);
+        assert_eq!(merged.coefficients[0], 2.0);
         let end = 2 + long.len();
         let offsets = [0, 2, end, end, end + long.len()];
         let indices = [vec![0, big], long.clone(), long, vec![big, big]].concat();
@@ -588,9 +612,25 @@ mod tests {
     }
 
     #[test]
+    fn sparse_slots_reset_across_mixed_rows() {
+        let long: Vec<_> = (0..65).rev().collect();
+        assert_eq!(merge_repeats(&[0], &long, &[1.0; 65], 1 << 20), None);
+        let ind = [vec![1, 2], long.clone(), vec![64, 64, 3], long, vec![0, 64]].concat();
+        let beg = [0, 2, 67, 70, 70];
+        let val: Vec<_> = (0..ind.len()).map(|i| i as f64).collect();
+        assert_eq!(
+            merge_repeats(&beg, &ind, &val, 1 << 20),
+            Some(reference(&beg, &ind, &val))
+        );
+    }
+
+    #[test]
     fn merge_keeps_empty_rows() {
         let merged = merge_repeats(&[0, 0, 2, 2], &[3, 3, 1], &[1.0, 2.0, 5.0], 4);
-        assert_eq!(merged, Some((vec![0, 0, 1, 1], vec![3, 1], vec![3.0, 5.0])));
+        assert_eq!(
+            merged,
+            Some(csr(vec![0, 0, 1, 1], vec![3, 1], vec![3.0, 5.0]))
+        );
     }
 
     #[test]
@@ -599,23 +639,30 @@ mod tests {
         let merged = merge_repeats(&[0, 2], &[1, 1, 0, 2], &[1.0, 2.0, 3.0, 4.0], 3);
         assert_eq!(
             merged,
-            Some((vec![0, 1], vec![1, 0, 2], vec![3.0, 3.0, 4.0]))
+            Some(csr(vec![0, 1], vec![1, 0, 2], vec![3.0, 3.0, 4.0]))
         );
         // Repeat in the last row; earlier rows are copied unchanged.
         let merged = merge_repeats(&[0, 2, 3], &[0, 1, 2, 1, 1], &[1.0, 2.0, 3.0, 4.0, 5.0], 3);
         assert_eq!(
             merged,
-            Some((vec![0, 2, 3], vec![0, 1, 2, 1], vec![1.0, 2.0, 3.0, 9.0]))
+            Some(csr(
+                vec![0, 2, 3],
+                vec![0, 1, 2, 1],
+                vec![1.0, 2.0, 3.0, 9.0]
+            ))
         );
         // Repeat in a row that follows empty rows.
         let merged = merge_repeats(&[0, 1, 1, 1], &[2, 0, 0], &[1.0, 2.0, 3.0], 3);
-        assert_eq!(merged, Some((vec![0, 1, 1, 1], vec![2, 0], vec![1.0, 5.0])));
+        assert_eq!(
+            merged,
+            Some(csr(vec![0, 1, 1, 1], vec![2, 0], vec![1.0, 5.0]))
+        );
         // A variable seen in an earlier row repeats inside the first repeating row: a table
         // reset that misses or over-reaches would merge it wrongly.
         let merged = merge_repeats(&[0, 2], &[0, 1, 0, 2, 0], &[1.0, 2.0, 3.0, 4.0, 5.0], 3);
         assert_eq!(
             merged,
-            Some((vec![0, 2], vec![0, 1, 0, 2], vec![1.0, 2.0, 8.0, 4.0]))
+            Some(csr(vec![0, 2], vec![0, 1, 0, 2], vec![1.0, 2.0, 8.0, 4.0]))
         );
     }
 
@@ -646,7 +693,7 @@ mod tests {
             let want = reference(&cbeg, &cind, &cval);
             match merge_repeats(&cbeg, &cind, &cval, width) {
                 Some(got) => assert_eq!(got, want, "cbeg {cbeg:?} cind {cind:?}"),
-                None => assert_eq!((cbeg.clone(), cind.clone(), cval.clone()), want),
+                None => assert_eq!(csr(cbeg, cind, cval), want),
             }
         }
     }
