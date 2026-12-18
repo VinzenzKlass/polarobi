@@ -7,8 +7,8 @@ description: API reference of the functions and types exported by the polarobi m
 
 Functions and types importable from `polarobi` directly. Like the [`DataFrame.grb`](namespace.md) methods, the
 constraint insertion functions take the gurobipy model as their first argument and identify variables and constraints by an
-`idx` column. `add_constr` and `add_constrs` also accept a list of term sources, for constraints that span several
-variable families.
+`idx` column. `add_constr`, `add_constrs` and `add_bounds` accept a list of term sources for constraints
+that span several variable families.
 
 ::: polarobi._api
     options:
