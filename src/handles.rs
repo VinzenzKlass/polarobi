@@ -121,3 +121,84 @@ pub fn with_handles<F: FnOnce() -> c_int>(
     }
     Ok(rc)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use pyo3::exceptions::PyMemoryError;
+
+    use super::*;
+
+    // Start with two existing handles. The stand-in constructor returns the new index.
+    fn run(count: usize, fail_at: Option<usize>, rc: c_int, calls: usize) -> PyResult<c_int> {
+        Python::initialize();
+        Python::attach(|py| {
+            let pool = PyList::new(py, [0, 1])?;
+            let module = PyModule::from_code(
+                py,
+                c"def handle(stop, i):
+    if i == stop:
+        raise MemoryError('handle allocation')
+    return i
+",
+                c"handles.py",
+                c"test_handles",
+            )?;
+            let cls = module.getattr("handle")?;
+            let stop = fail_at.into_pyobject(py)?;
+            let invoked = AtomicUsize::new(0);
+            // SAFETY: the closure only reads the return code and increments a scoped atomic.
+            let call = unsafe {
+                GurobiCall::new(|| {
+                    invoked.fetch_add(1, Ordering::Relaxed);
+                    rc
+                })
+            };
+            let result = with_handles(&stop, Some((&pool, &cls)), count, call);
+            assert_eq!(invoked.load(Ordering::Relaxed), calls);
+            let end = if matches!(result, Ok(0)) {
+                2 + count
+            } else {
+                2
+            };
+            assert_eq!(pool.extract::<Vec<usize>>()?, (0..end).collect::<Vec<_>>());
+            result
+        })
+    }
+
+    #[test]
+    fn publishes_the_complete_batch_only_on_success() {
+        for n in [0, 1, OVERLAP_MIN - 1, OVERLAP_MIN] {
+            for rc in [0, 17] {
+                assert_eq!(run(n, None, rc, 1).unwrap(), rc);
+            }
+        }
+    }
+
+    #[test]
+    fn constructor_failure_prevents_small_native_calls() {
+        let n = OVERLAP_MIN - 1;
+        for index in [2, 2 + n / 2, 1 + n] {
+            let error = run(n, Some(index), 0, 0).unwrap_err();
+            Python::attach(|py| assert!(error.is_instance_of::<PyMemoryError>(py)));
+        }
+    }
+
+    #[test]
+    fn concurrent_failure_preserves_the_constructor_error_after_commit() {
+        let n = OVERLAP_MIN;
+        for index in [2, 2 + n / 2, 1 + n] {
+            let error = run(n, Some(index), 0, 1).unwrap_err();
+            Python::attach(|py| {
+                assert!(error.is_instance_of::<ModelIntegrityError>(py));
+                assert!(error.cause(py).unwrap().is_instance_of::<PyMemoryError>(py));
+            });
+        }
+    }
+
+    #[test]
+    fn native_rejection_takes_precedence_over_concurrent_constructor_failure() {
+        assert_eq!(run(OVERLAP_MIN, Some(2), 17, 1).unwrap(), 17);
+    }
+}
