@@ -193,6 +193,88 @@ def add_constrs(
     return added if by or idx == "__polarobi_all" else added.drop("__polarobi_all")
 
 
+def add_bounds(
+    model: gp.Model,
+    terms: pl.DataFrame | Sequence[Source],
+    rows: pl.DataFrame,
+    *,
+    by: str | Sequence[str],
+    lb: IntoColumn | None = None,
+    ub: IntoColumn | None = None,
+    active: str | None = None,
+    name: str | pl.Expr | None = None,
+    var: str = "idx",
+    coef: IntoColumn = 1.0,
+    drop_empty: bool = True,
+    idx: str = "idx",
+) -> pl.DataFrame:
+    """Add `lb <= sum(coef * x[var]) <= ub` for each row.
+
+    With `active`, bounds multiply the variable indexed by that column of `rows`:
+    `lb * y <= sum(coef * x[var]) <= ub * y`. This is a linear formulation, not an
+    indicator constraint; callers normally use a binary activation variable.
+
+    :param model: The Gurobi model to add constraints to.
+    :param terms: DataFrame or sources (`frame`, `(frame, coef)` or `(frame, coef, var)`).
+    :param rows: Bounds and optional activation indices, one row per bounded expression.
+        Repeated keys create separate constraints with their own bounds and activation.
+        Columns starting with the reserved prefix `__polarobi_row` are rejected.
+    :param by: Nonempty key columns matching terms to rows.
+    :param lb: Lower bounds evaluated against original rows; None omits lower constraints.
+    :param ub: Upper bounds evaluated against original rows; None omits upper constraints.
+    :param active: Optional variable-index column in rows, with integer dtype and no nulls.
+    :param name: Constraint names evaluated against original rows; string prefixes get
+        `_lb` and `_ub` suffixes.
+    :param var: Variable-index column for a single terms frame.
+    :param coef: Term coefficients for a single terms frame.
+    :param drop_empty: Drop rows with no matching expression terms, even with activation.
+    :param idx: Output constraint-index column, which must not already exist in rows.
+        Use `idx="c_idx"` when rows carries activation indices in `idx`.
+    :return: Rows with `bound` (`lb` or `ub`) and `idx`, lower constraints first.
+        Infinite lower/upper bounds in the unbounded direction are omitted.
+    """
+    by = (by,) if isinstance(by, str) else tuple(by)
+    if not by:
+        raise ValueError("rows need key columns: pass `by`")
+    if lb is None and ub is None:
+        raise ValueError("add_bounds needs at least one of lb or ub")
+    if "bound" in rows.columns or idx == "bound":
+        raise ValueError("'bound' is reserved for the bound side in add_bounds")
+    if idx in rows.columns:
+        raise ValueError(f"output index column {idx!r} already exists in rows")
+    if idx.startswith(_ROW) or any(column.startswith(_ROW) for column in rows.columns):
+        raise ValueError(f"column prefix {_ROW!r} is reserved in add_bounds")
+    if active is not None:
+        activation = rows.get_column(active)
+        if activation.has_nulls():
+            raise ValueError("activation indices must not contain nulls")
+        if not activation.dtype.is_integer():
+            raise ValueError("activation indices must have integer dtype")
+    grouped = prepare_constr_terms(terms, by=by, coef=coef, var=var)
+    frames: list[pl.DataFrame] = []
+    for side, value in (("lb", lb), ("ub", ub)):
+        if value is None:
+            continue
+        bounds = _column(rows, value, pl.Float64)
+        if bounds.has_nulls() or bounds.is_nan().any():
+            raise ValueError("bounds must not contain nulls or NaN")
+        lower = side == "lb"
+        keep = bounds > -_INFINITY if lower else bounds < _INFINITY
+        names = _names(rows, f"{name}_{side}" if isinstance(name, str) else name, by)
+        values = bounds.filter(keep)
+        aligned = align_constr_rows(
+            grouped,
+            rows.filter(keep),
+            by=by,
+            sense=">=" if lower else "<=",
+            rhs=values if active is None else Var(active, values),
+            name=None if names is None else pl.lit(names.filter(keep).str.strip_suffix(_NUL)),
+            drop_empty=drop_empty,
+        )
+        frames.append(aligned.with_columns(pl.lit(side).alias("bound")))
+    return insert_constr_rows(model, pl.concat(frames), idx=idx)
+
+
 def _group_terms(
     terms: pl.DataFrame, by: Sequence[str], var: str, coef: IntoColumn
 ) -> pl.DataFrame:
@@ -514,85 +596,3 @@ def _key_text(column: str, dtype: pl.DataType) -> pl.Expr:
     else:
         raise TypeError(f"key column {column!r} has unsupported type {dtype} for names")
     return pl.when(value.is_null()).then(pl.lit("None")).otherwise(text)
-
-
-def add_bounds(
-    model: gp.Model,
-    terms: pl.DataFrame | Sequence[Source],
-    rows: pl.DataFrame,
-    *,
-    by: str | Sequence[str],
-    lb: IntoColumn | None = None,
-    ub: IntoColumn | None = None,
-    active: str | None = None,
-    name: str | pl.Expr | None = None,
-    var: str = "idx",
-    coef: IntoColumn = 1.0,
-    drop_empty: bool = True,
-    idx: str = "idx",
-) -> pl.DataFrame:
-    """Add `lb <= sum(coef * x[var]) <= ub` for each row.
-
-    With `active`, bounds multiply the variable indexed by that column of `rows`:
-    `lb * y <= sum(coef * x[var]) <= ub * y`. This is a linear formulation, not an
-    indicator constraint; callers normally use a binary activation variable.
-
-    :param model: The Gurobi model to add constraints to.
-    :param terms: DataFrame or sources (`frame`, `(frame, coef)` or `(frame, coef, var)`).
-    :param rows: Bounds and optional activation indices, one row per bounded expression.
-        Repeated keys create separate constraints with their own bounds and activation.
-        Columns starting with the reserved prefix `__polarobi_row` are rejected.
-    :param by: Nonempty key columns matching terms to rows.
-    :param lb: Lower bounds evaluated against original rows; None omits lower constraints.
-    :param ub: Upper bounds evaluated against original rows; None omits upper constraints.
-    :param active: Optional variable-index column in rows, with integer dtype and no nulls.
-    :param name: Constraint names evaluated against original rows; string prefixes get
-        `_lb` and `_ub` suffixes.
-    :param var: Variable-index column for a single terms frame.
-    :param coef: Term coefficients for a single terms frame.
-    :param drop_empty: Drop rows with no matching expression terms, even with activation.
-    :param idx: Output constraint-index column, which must not already exist in rows.
-        Use `idx="c_idx"` when rows carries activation indices in `idx`.
-    :return: Rows with `bound` (`lb` or `ub`) and `idx`, lower constraints first.
-        Infinite lower/upper bounds in the unbounded direction are omitted.
-    """
-    by = (by,) if isinstance(by, str) else tuple(by)
-    if not by:
-        raise ValueError("rows need key columns: pass `by`")
-    if lb is None and ub is None:
-        raise ValueError("add_bounds needs at least one of lb or ub")
-    if "bound" in rows.columns or idx == "bound":
-        raise ValueError("'bound' is reserved for the bound side in add_bounds")
-    if idx in rows.columns:
-        raise ValueError(f"output index column {idx!r} already exists in rows")
-    if idx.startswith(_ROW) or any(column.startswith(_ROW) for column in rows.columns):
-        raise ValueError(f"column prefix {_ROW!r} is reserved in add_bounds")
-    if active is not None:
-        activation = rows.get_column(active)
-        if activation.has_nulls():
-            raise ValueError("activation indices must not contain nulls")
-        if not activation.dtype.is_integer():
-            raise ValueError("activation indices must have integer dtype")
-    grouped = prepare_constr_terms(terms, by=by, coef=coef, var=var)
-    frames: list[pl.DataFrame] = []
-    for side, value in (("lb", lb), ("ub", ub)):
-        if value is None:
-            continue
-        bounds = _column(rows, value, pl.Float64)
-        if bounds.has_nulls() or bounds.is_nan().any():
-            raise ValueError("bounds must not contain nulls or NaN")
-        lower = side == "lb"
-        keep = bounds > -_INFINITY if lower else bounds < _INFINITY
-        names = _names(rows, f"{name}_{side}" if isinstance(name, str) else name, by)
-        values = bounds.filter(keep)
-        aligned = align_constr_rows(
-            grouped,
-            rows.filter(keep),
-            by=by,
-            sense=">=" if lower else "<=",
-            rhs=values if active is None else Var(active, values),
-            name=None if names is None else pl.lit(names.filter(keep).str.strip_suffix(_NUL)),
-            drop_empty=drop_empty,
-        )
-        frames.append(aligned.with_columns(pl.lit(side).alias("bound")))
-    return insert_constr_rows(model, pl.concat(frames), idx=idx)
