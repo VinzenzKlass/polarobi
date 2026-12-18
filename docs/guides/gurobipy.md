@@ -88,6 +88,8 @@ polarobi.set_objective(model, [(shipments, "revenue"), (shortage, -pl.col("penal
 Each source is a frame (coefficient `1.0`, variable column `idx`), `(frame, coef)` or `(frame, coef, var)`.
 Coefficients accept scalars, column names, expressions and Series, evaluated against each source. For a single
 frame, pass `coef=` and `var=` directly. Repeated variable indices have their coefficients summed.
+String coefficients are literal column names, even names such as `^cost$` or `*`; use a Polars
+expression explicitly if you want expression or selector behavior.
 The default sense is `"max"`; use `"min"` to minimize. Each call replaces the entire objective, including old
 coefficients on variables omitted from the terms, the constant and quadratic terms. An empty frame clears it.
 The function leaves pending additions lazy, updating only if the model has pending deletions.
@@ -104,6 +106,9 @@ Polars validates and combines the terms into a dense Arrow objective column, pre
 summation order. Rust replaces the objective through Gurobi's C API. No Python variable handles,
 `LinExpr` or per-term Python lists are built.
 Null or non-finite coefficients and non-finite sums raise `ValueError` before any model changes.
+Multi-objective models are not supported: `ValueError` is raised before replacement, including when
+additional objectives are still pending or `setObjectiveN` defines only objective zero. Existing
+objectives and sense are preserved. Use gurobipy's multi-objective API instead.
 
 Model settings and objectives that are easier to write as gurobipy expressions still work as usual:
 

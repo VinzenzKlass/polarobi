@@ -41,6 +41,8 @@ def add_var(
     """
     Add a single variable, returning a one-row frame with its column index `idx`.
     Does not call `model.update()`, unless the model has pending deletions.
+    Multi-objective models, including pending objectives, are rejected without replacing any
+    objective. Use gurobipy's multi-objective API for those models.
 
     :param model: The Gurobi model to add the variable to.
     :param lb: Lower bound for the variable.
@@ -260,12 +262,14 @@ def set_objective(
     :param sense: Objective sense: `"max"` or `"min"`.
     :param var: Column name for variable indices when `terms` is a single DataFrame.
     :param coef: Coefficient for each term when `terms` is a single DataFrame.
-    :raises ValueError: Invalid sense, empty source sequence, invalid variable indices or a
-        coefficient Series whose length differs from the source's row count. Null/non-finite
+    :raises ValueError: Multi-objective model, invalid sense, empty source sequence, invalid indices
+        or a coefficient Series whose length differs from the source's row count. Null/non-finite
         coefficients and non-finite sums are also rejected before changing the model.
     """
     if sense not in ("max", "min"):
         raise ValueError('sense must be "max" or "min"')
+    if model.IsMultiObj or model.NumObj > 1:
+        raise ValueError("set_objective does not support multi-objective models")
     _sync(model)
     sources: Sequence[Source] = ((terms, coef, var),) if isinstance(terms, pl.DataFrame) else terms
     if not sources:
@@ -276,7 +280,7 @@ def set_objective(
         frame, source_coef, source_var = _unpack_source(source, i)
         if not frame.height:
             continue
-        indices = frame.get_column(source_var)
+        indices = frame.get_column(source_var).alias("idx")
         if not (indices.dtype.is_integer() or indices.dtype.is_float()):
             raise ValueError("objective variable indices must refer to variables in the model")
         # Valid Gurobi indices fit Int32, so Float64 represents all valid integers exactly and
@@ -287,13 +291,15 @@ def set_objective(
         )
         if not valid.fill_null(False).all():
             raise ValueError("objective variable indices must refer to variables in the model")
-        coefficients = _column(frame, source_coef, pl.Float64)
+        coefficients = (
+            frame.get_column(source_coef).cast(pl.Float64)
+            if isinstance(source_coef, str)
+            else _column(frame, source_coef, pl.Float64)
+        ).alias("coef")
         if not coefficients.is_finite().fill_null(False).all():
             raise ValueError("objective coefficients and their sums must be finite")
         # Evaluate coefficients on the original frame, never on converted indices.
-        frames.append(
-            pl.DataFrame({"idx": _column(frame, source_var, pl.Int32), "coef": coefficients})
-        )
+        frames.append(pl.DataFrame({"idx": indices.cast(pl.Int32), "coef": coefficients}))
     objective = pl.repeat(0.0, nvars, eager=True)
     if frames:
         grouped = (

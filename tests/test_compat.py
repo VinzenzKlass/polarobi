@@ -383,3 +383,38 @@ def test_set_objective_invalid_index(model: gp.Model, index: int | None) -> None
     polarobi.add_var(model)
     with pytest.raises(ValueError, match="objective variable indices"):
         polarobi.set_objective(model, pl.DataFrame({"idx": [index]}))
+
+
+@pytest.mark.parametrize("pending", [False, True])
+@pytest.mark.parametrize("count", [1, 2])
+def test_set_objective_rejects_multiobjective_without_replacing(
+    model: gp.Model, pending: bool, count: int
+) -> None:
+    variable = model.addVar(obj=7.0)
+    model.ModelSense = gp.GRB.MINIMIZE
+    model.update()
+    for i in range(count):
+        model.setObjectiveN((i + 2) * variable + i + 3, i, priority=i + 1)
+    if not pending:
+        model.update()
+    with pytest.raises(ValueError, match="multi-objective"):
+        polarobi.set_objective(model, pl.DataFrame({"idx": [0]}), coef=99.0)
+    model.update()
+    assert model.IsMultiObj == 1
+    assert model.NumObj == count
+    assert model.ModelSense == gp.GRB.MINIMIZE
+    for i in range(count):
+        objective = model.getObjective(i)
+        assert objective.getCoeff(0) == i + 2
+        assert objective.getConstant() == i + 3
+
+
+def test_set_objective_rejects_pending_objective_count(model: gp.Model) -> None:
+    x = polarobi.add_var(model, obj=7.0)
+    model.update()
+    model.NumObj = 2
+    with pytest.raises(ValueError, match="multi-objective"):
+        polarobi.set_objective(model, x, coef=99.0)
+    model.update()
+    assert model.NumObj == 2
+    assert model.getObjective(0).getCoeff(0) == 7.0

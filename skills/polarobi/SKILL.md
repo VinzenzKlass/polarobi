@@ -147,6 +147,7 @@ polarobi.set_objective(model, [(shipments, "revenue"), (shortage, -pl.col("penal
 or a sequence of sources: `frame` (coefficient `1.0`, index column `idx`), `(frame, coef)` or
 `(frame, coef, var)`. Coefficients accept scalars, column names, expressions and Series, evaluated
 against each original source. The `var` / `coef` keywords apply only to a single frame.
+String coefficients are literal column names, not regex selectors.
 
 Repeated variable indices have their coefficients summed. Each call **replaces the entire objective**:
 variables omitted from the terms get zero coefficients, and previous constant and quadratic terms
@@ -160,6 +161,8 @@ Null/non-finite coefficients and non-finite sums raise `ValueError` before chang
 For objectives built with `obj=` in `add_vars`, set `model.ModelSense = gp.GRB.MAXIMIZE` as usual if
 needed. Use `model.setObjective` for quadratic objectives or gurobipy expressions, and gurobipy for
 multi-objective settings and other model parameters.
+`set_objective` rejects multi-objective models (including pending objectives and a single objective
+set through `setObjectiveN`) with `ValueError` before replacing anything.
 
 ## Results and attributes
 

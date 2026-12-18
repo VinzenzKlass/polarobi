@@ -284,8 +284,60 @@ def test_objective_empty_model_and_bad_coefficient_length(native_call: Mock) -> 
         )
 
 
+@pytest.mark.parametrize("source_order", ["single", "wrapped", "first", "last"])
+@pytest.mark.parametrize("column", ["^cost$", "*"])
+def test_objective_string_coefficients_are_literal_column_names(
+    native_call: Mock, source_order: str, column: str
+) -> None:
+    model = _model(1)
+    frame = pl.DataFrame({"idx": [0], "cost": [999.0], column: [3.0]})
+    valid = pl.DataFrame({"idx": [0]})
+    if source_order == "single":
+        polarobi.set_objective(cast(gp.Model, model), frame, coef=column)
+    elif source_order == "wrapped":
+        polarobi.set_objective(cast(gp.Model, model), [(frame, column)])
+    elif source_order == "first":
+        polarobi.set_objective(cast(gp.Model, model), [(frame, column), valid])
+    else:
+        polarobi.set_objective(cast(gp.Model, model), [valid, (frame, column)])
+    objective: pl.Series = native_call.call_args.args[1]
+    assert objective.to_list() == [4.0 if source_order in ("first", "last") else 3.0]
+
+
+def test_objective_regex_string_does_not_select_another_column(native_call: Mock) -> None:
+    with pytest.raises(pl.exceptions.ColumnNotFoundError):
+        polarobi.set_objective(
+            cast(gp.Model, _model(1)), pl.DataFrame({"idx": [0], "cost": [3.0]}), coef="^cost$"
+        )
+    native_call.assert_not_called()
+
+
+def test_objective_variable_column_is_literal(native_call: Mock) -> None:
+    frame = pl.DataFrame({"idx": [9], "^idx$": [0]})
+    polarobi.set_objective(cast(gp.Model, _model(1)), frame, var="^idx$")
+    objective: pl.Series = native_call.call_args.args[1]
+    assert objective.to_list() == [1.0]
+
+
+@pytest.mark.parametrize("is_multi, count", [(1, 1), (1, 2), (0, 2)])
+def test_objective_rejects_multiobjective_before_any_mutation(
+    native_call: Mock, is_multi: int, count: int
+) -> None:
+    model = _model(1)
+    model.IsMultiObj = is_multi
+    model.NumObj = count
+    model._has_pending_deletions.return_value = True
+    with pytest.raises(ValueError, match="multi-objective"):
+        polarobi.set_objective(cast(gp.Model, model), pl.DataFrame({"idx": [0]}))
+    native_call.assert_not_called()
+    model.update.assert_not_called()
+    model.setObjective.assert_not_called()
+
+
 def _model(nvars: int) -> Mock:
     return Mock(
+        IsMultiObj=0,
+        NumObj=1,
         _cmodel=object(),
         _internal_vars=[None] * nvars,
         _has_pending_deletions=Mock(return_value=False),
