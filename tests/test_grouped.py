@@ -1,0 +1,209 @@
+# Cached term lists are inspected deliberately in the solver-independent tests.
+# pyright: reportPrivateUsage=false
+from collections.abc import Iterator, Sequence
+from typing import cast
+from unittest.mock import Mock
+
+import gurobipy as gp
+import polarobi
+import polars as pl
+import pytest
+from polarobi import GurobiFrame as grb
+from polarobi import _api, _handles, _native
+
+from tests.harness.compare import assert_identical
+
+
+@pytest.fixture
+def models() -> Iterator[tuple[gp.Model, gp.Model]]:
+    with gp.Env(params={"OutputFlag": 0}) as env:
+        with gp.Model(env=env) as grouped, gp.Model(env=env) as reference:
+            for model in (grouped, reference):
+                model.addVars(3, name="x")
+            yield grouped, reference
+
+
+@pytest.mark.parametrize("by", ["k", ("k",), ["k"]])
+@pytest.mark.parametrize("drop_empty", [True, False])
+def test_reuse_with_rows(
+    models: tuple[gp.Model, gp.Model],
+    by: str | Sequence[str],
+    drop_empty: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model, reference = models
+    terms = pl.DataFrame({"k": ["b", None, "b", "a"], "var": [0, 1, 0, 2], "q": [2, 3, 4, 5]})
+    expr = grb(terms).sum(by=by, coef=pl.col("q") * 2, var="var")
+    rows = pl.DataFrame({"k": ["a", "missing", None, "b", "a"], "rhs": [10, 20, 30, 40, 50]})
+
+    def no_regroup(*args: object, **kwargs: object) -> pl.DataFrame:
+        raise AssertionError("cached expressions must not regroup")
+
+    monkeypatch.setattr(_api, "_group_terms", no_regroup)
+    # Pending variables are deliberately used without an update on the polarobi side.
+    reference.update()
+    variables = reference.getVars()
+    coefficients = {"a": (2, 10.0), None: (1, 6.0), "b": (0, 12.0)}
+    for family in ("first", "second"):
+        added = expr.add_constrs(
+            model,
+            rows,
+            sense=pl.Series(["<", ">", "=", "<", ">"]),
+            rhs="rhs",
+            name=family,
+            drop_empty=drop_empty,
+            idx="row_idx",
+        )
+        assert added.columns == ["k", "rhs", "row_idx"]
+        assert added["k"].to_list() == (
+            ["a", None, "b", "a"] if drop_empty else rows["k"].to_list()
+        )
+        for key, rhs, sense in zip(rows["k"], rows["rhs"], ("<", ">", "=", "<", ">"), strict=True):
+            if key == "missing" and drop_empty:
+                continue
+            lhs = gp.LinExpr()
+            if key in coefficients:
+                index, coefficient = coefficients[key]
+                lhs.addTerms(coefficient, variables[index])
+            reference.addLConstr(lhs, sense, rhs, name=f"{family}[{key}]")
+    assert_identical(model, reference)
+
+
+@pytest.mark.parametrize("coef", [2.0, "q", pl.col("q"), pl.Series([2.0, 2.0, 2.0])])
+def test_inferred_rows(models: tuple[gp.Model, gp.Model], coef: polarobi.IntoColumn) -> None:
+    model, reference = models
+    terms = pl.DataFrame({"k": [2, 1, 2], "idx": [0, 1, 2], "q": [2, 2, 2]})
+    expr = grb(terms).sum(by="k", coef=coef)
+    added = expr.add_constrs(model, sense="<=", rhs=pl.col("k"), name="cap")
+    assert added["k"].to_list() == [2, 1]
+    grb(terms).add_constrs(reference, by="k", coef=coef, sense="<=", rhs=pl.col("k"), name="cap")
+    assert_identical(model, reference)
+
+
+def test_multiple_sources(models: tuple[gp.Model, gp.Model]) -> None:
+    model, reference = models
+    first = pl.DataFrame({"k": [2, 1], "idx": [0, 1]}, schema={"k": pl.Int32, "idx": pl.UInt32})
+    second = pl.DataFrame({"k": [1, 3], "other": [1, 2], "q": [3, 4]})
+    sources: tuple[polarobi.Source, ...] = (first, (first, -1.0), (second, "q", "other"))
+    expr = polarobi.sum(sources, by=("k",))
+    added = expr.add_constrs(model, sense="=", rhs=0.0, name="mixed")
+    assert added["k"].to_list() == [2, 1, 3]
+    polarobi.add_constrs(reference, sources, by="k", sense="=", name="mixed")
+    assert_identical(model, reference)
+
+
+@pytest.mark.parametrize("empty", [True, False])
+def test_sum_all(models: tuple[gp.Model, gp.Model], empty: bool) -> None:
+    model, reference = models
+    terms = pl.DataFrame({"idx": [0, 1, 2]})
+    if empty:
+        terms = terms.head(0)
+    expr = polarobi.sum(terms, by=())
+    added = expr.add_constrs(model, sense="=", rhs=1.0, name="total")
+    assert added.columns == ["idx"]
+    assert added.height == (0 if empty else 1)
+    polarobi.add_constr(reference, terms, sense="=", rhs=1.0, name="total")
+    assert_identical(model, reference)
+    with pytest.raises(ValueError, match="rows need key columns"):
+        expr.add_constrs(model, pl.DataFrame({"rhs": [1]}), sense="=")
+
+
+@pytest.mark.parametrize("drop_empty", [True, False])
+def test_empty_terms(models: tuple[gp.Model, gp.Model], drop_empty: bool) -> None:
+    model, reference = models
+    terms = pl.DataFrame(schema={"k": pl.String, "idx": pl.UInt32})
+    rows = pl.DataFrame({"k": ["a", "b"]})
+    expr = grb(terms).sum(by="k")
+    added = expr.add_constrs(model, rows, sense="=", drop_empty=drop_empty)
+    assert added.height == (0 if drop_empty else 2)
+    grb(terms).add_constrs(reference, rows, by="k", sense="=", drop_empty=drop_empty)
+    assert_identical(model, reference)
+
+
+def test_invalid_inputs(models: tuple[gp.Model, gp.Model]) -> None:
+    model, reference = models
+    with pytest.raises(ValueError, match="at least one source"):
+        polarobi.sum((), by="k")
+    terms = pl.DataFrame({"k": ["a"], "idx": [7]})
+    expr = grb(terms).sum(by="k")
+    with pytest.raises(gp.GurobiError, match="out of range"):
+        expr.add_constrs(model, sense="=")
+    assert_identical(model, reference)
+
+
+def test_grouping_without_model() -> None:
+    terms = pl.DataFrame({"k": ["b", "a", "b"], "idx": [0, 1, 2], "q": [2, 3, 4]})
+    expr = grb(terms).sum(by="k", coef="q")
+    assert expr._grouped.to_dict(as_series=False) == {
+        "k": ["b", "a"],
+        "__polarobi_rowvars": [[0, 2], [1]],
+        "__polarobi_rowcoefs": [[2.0, 4.0], [3.0]],
+    }
+    sources: tuple[polarobi.Source, ...] = (terms, (terms, -pl.col("q")))
+    combined = polarobi.sum(sources, by="k")
+    assert combined._grouped["__polarobi_rowcoefs"].to_list() == [
+        [1.0, 1.0, -2.0, -4.0],
+        [1.0, -3.0],
+    ]
+    with pytest.raises(ValueError, match="at least one source"):
+        polarobi.sum((), by="k")
+
+
+def test_grouping_snapshots_coefficients() -> None:
+    terms = pl.DataFrame({"k": [1, 1], "idx": [0, 1], "q": [2, 3]})
+    expr = grb(terms).sum(by="k", coef="q")
+    terms.replace_column(2, pl.Series("q", [9, 9]))
+    assert expr._grouped["__polarobi_rowcoefs"].to_list() == [[2.0, 3.0]]
+
+
+@pytest.mark.parametrize("drop_empty", [True, False])
+def test_cached_insertion_without_solver(monkeypatch: pytest.MonkeyPatch, drop_empty: bool) -> None:
+    """Exercise the real rows/CSR pipeline, mocking only the native model boundary."""
+    model = Mock(spec=gp.Model)
+    model._has_pending_deletions.return_value = False
+    model._cmodel = object()
+    model._internal_vars = [None] * 3
+    model._constrs = []
+    captured: list[tuple[pl.Series, pl.Series, pl.Series, pl.Series]] = []
+
+    def add_native(
+        cmodel: object,
+        indices: pl.Series,
+        coefs: pl.Series,
+        sense: pl.Series,
+        rhs: pl.Series,
+        n_vars: int,
+        **kwargs: object,
+    ) -> None:
+        captured.append((indices, coefs, sense, rhs))
+
+    def no_regroup(*args: object, **kwargs: object) -> pl.DataFrame:
+        raise AssertionError("cached insertion must not regroup")
+
+    monkeypatch.setattr(_native, "add_constrs", add_native)
+    monkeypatch.setattr(_handles, "target", Mock(return_value={}))
+    monkeypatch.setattr(_handles, "added", Mock())
+    terms = pl.DataFrame({"k": ["b", None, "b", "a"], "idx": [0, 1, 2, 2]})
+    expr = grb(terms).sum(by="k", coef=2.0)
+    monkeypatch.setattr(_api, "_group_terms", no_regroup)
+    rows = pl.DataFrame({"k": ["a", "missing", None, "b", "a"]})
+    for family in ("first", "second"):
+        added = expr.add_constrs(
+            cast(gp.Model, model),
+            rows,
+            sense="<=",
+            rhs=pl.Series([1, 2, 3, 4, 5]),
+            name=family,
+            drop_empty=drop_empty,
+        )
+        assert added.height == (4 if drop_empty else 5)
+    indices, coefs, sense, rhs = captured[0]
+    assert indices.to_list() == (
+        [[2], [1], [0, 2], [2]] if drop_empty else [[2], [], [1], [0, 2], [2]]
+    )
+    assert coefs.to_list() == (
+        [[2.0], [2.0], [2.0, 2.0], [2.0]] if drop_empty else [[2.0], [], [2.0], [2.0, 2.0], [2.0]]
+    )
+    assert sense.to_list() == [ord("<")] * added.height
+    assert rhs.to_list() == ([1, 3, 4, 5] if drop_empty else [1, 2, 3, 4, 5])
+    assert captured[0][0].equals(captured[1][0])

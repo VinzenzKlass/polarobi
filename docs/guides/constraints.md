@@ -110,6 +110,37 @@ is the same as `grb(df).add_constrs(model, ..., coef=c, var=v)`.
     too and are converted once.
 
 
+## Reusable Grouped Sums
+
+When several constraint families use the same left-hand side, group the terms once with `sum`:
+
+```python
+load = grb(x).sum(by="factory", coef="quantity")
+upper = load.add_constrs(model, factories, sense="<=", rhs="capacity", name="capacity")
+lower = load.add_constrs(model, factories, sense=">=", rhs="minimum", name="minimum")
+```
+
+For several variable families, `polarobi.sum` accepts the same term sources as `polarobi.add_constrs`:
+
+```python
+import polarobi
+
+load = polarobi.sum([(x_dist, "quantity"), (x_stock, "quantity")], by=("factory", "week"))
+load.add_constrs(model, factories, sense="<=", rhs="max_quantity")
+```
+
+Both return a `GroupedExpr` backed by a frame of per-key variable and coefficient lists, not Python
+expressions per constraint. `by`, `coef` and `var` are fixed at creation; coefficient expressions are
+evaluated then. No model is modified until `add_constrs` is called. Each call adds a new family without
+regrouping, with the same row alignment, naming, repeated-key and `drop_empty` behavior as `add_constrs`.
+Omit `rows` to use keys in order of first appearance. `by=()` sums all terms into one constraint, takes
+no explicit rows frame and uses a plain name; empty terms produce no constraints.
+
+The cached variable indices belong to their original model. Do not use the expression with another
+model or after removing variables, which shifts indices. This API does not create gurobipy `LinExpr`
+objects and does not support expression arithmetic or comparisons.
+
+
 ## Rows
 
 Without a rows frame, there is one constraint per distinct key in the terms, in order of first appearance, and

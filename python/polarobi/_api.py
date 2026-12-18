@@ -174,7 +174,15 @@ def add_constrs(
         terms, var, coef = _concat_sources(terms, by), _ROW + "var", _ROW + "coef"
     if not by:
         return _add_constr_over_all(model, terms, rows, sense, rhs, name, var, coef, idx)
-    _sync(model)
+    grouped = _group_terms(terms, by, var, coef)
+    return add_grouped_constrs(
+        model, grouped, rows, by=by, sense=sense, rhs=rhs, name=name, drop_empty=drop_empty, idx=idx
+    )
+
+
+def _group_terms(
+    terms: pl.DataFrame, by: Sequence[str], var: str, coef: IntoColumn
+) -> pl.DataFrame:
     vars_, coefs = _ROW + "vars", _ROW + "coefs"
     index = pl.col(var)
     if not isinstance(terms.schema.get(var), _INDEX_TYPES):
@@ -183,7 +191,37 @@ def add_constrs(
     # One list of variables and one of coefficients per key, keys in order of first appearance
     # and terms in their order. The lists are the CSR Gurobi takes: Arrow stores a list column
     # as one flat array of items plus the offset of each row into it.
-    grouped = terms.group_by(by, maintain_order=True).agg(vars_, coefs)
+    return terms.group_by(by, maintain_order=True).agg(vars_, coefs)
+
+
+def group_sum(
+    term_sources: pl.DataFrame | Sequence[Source], by: Sequence[str], coef: IntoColumn, var: str
+) -> pl.DataFrame:
+    """Prepare cached term lists for the frame-backed grouped expression API."""
+    if isinstance(term_sources, pl.DataFrame):
+        terms = term_sources
+    else:
+        terms = _concat_sources(term_sources, by)
+        var, coef = _ROW + "var", _ROW + "coef"
+    if not by:
+        terms = terms.with_columns(pl.lit(True).alias("__polarobi_all"))
+    return _group_terms(terms, by or ("__polarobi_all",), var, coef)
+
+
+def add_grouped_constrs(
+    model: gp.Model,
+    grouped: pl.DataFrame,
+    rows: pl.DataFrame | None = None,
+    *,
+    by: Sequence[str],
+    sense: Sense | pl.Series | pl.Expr,
+    rhs: IntoColumn = 0.0,
+    name: str | pl.Expr | None = None,
+    drop_empty: bool = True,
+    idx: str = "idx",
+) -> pl.DataFrame:
+    _sync(model)
+    vars_, coefs = _ROW + "vars", _ROW + "coefs"
     given = rows is not None
     if rows is None:
         rows = grouped
