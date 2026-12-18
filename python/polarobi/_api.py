@@ -5,8 +5,9 @@ import gurobipy as gp
 import polars as pl
 
 from . import _handles, _native
+from ._models import IntoColumn as IntoColumn
+from ._models import Var
 
-type IntoColumn = pl.Series | pl.Expr | str | float | int
 type Coef = IntoColumn
 type Sense = Literal["<", "<=", ">", ">=", "=", "=="]
 type Source = pl.DataFrame | tuple[pl.DataFrame, Coef] | tuple[pl.DataFrame, Coef, str]
@@ -141,7 +142,7 @@ def add_constrs(
     *,
     by: str | Sequence[str],
     sense: Sense | pl.Series | pl.Expr,
-    rhs: IntoColumn = 0.0,
+    rhs: IntoColumn | Var = 0.0,
     name: str | pl.Expr | None = None,
     var: str = "idx",
     coef: IntoColumn = 1.0,
@@ -160,7 +161,8 @@ def add_constrs(
     :param by: Columns to use as keys for grouping terms into constraints.
     :param sense: Constraint sense: `<` or `<=` (less than or equal), `>` or `>=`
         (greater than or equal), or `=` or `==` (equal).
-    :param rhs: Right-hand side for constraints.
+    :param rhs: Right-hand side for constraints. `polarobi.var(column, coef=1.0)` references
+        a variable in each row; its coefficient is evaluated against the rows frame.
     :param name: Name for constraints.
     :param var: Column name for variable indices when `terms` is a single DataFrame.
     :param coef: Coefficient for each term when `terms` is a single DataFrame.
@@ -191,7 +193,14 @@ def add_constrs(
     # are then dropped along with rows that have no terms. gurobipy turns a -0.0 bound into 0.0
     # (polars simplifies `x + 0.0` to `x`, so that does not work here).
     names = _names(rows, name, by)
-    bound = _column(rows, rhs, pl.Float64)
+    if isinstance(rhs, Var):
+        rows = rows.with_columns(
+            _column(rows, rhs.column, pl.Int32).alias(_ROW + "rhsvar"),
+            (-_column(rows, rhs.coef, pl.Float64)).alias(_ROW + "rhscoef"),
+        )
+        bound = _column(rows, 0.0, pl.Float64)
+    else:
+        bound = _column(rows, rhs, pl.Float64)
     rows = rows.with_columns(
         bound.to_frame()
         .select(pl.when(bound == 0).then(0.0).otherwise(bound))
@@ -212,6 +221,15 @@ def add_constrs(
         )
         if not drop_empty:
             rows = rows.with_columns(pl.col(vars_).fill_null([]), pl.col(coefs).fill_null([]))
+    if isinstance(rhs, Var):
+        # Append per row, not per key: repeated keys may have different RHS variables.
+        # Empty-row filtering still depends only on the original LHS terms.
+        rows = rows.with_columns(
+            pl.concat_list(pl.col(vars_).cast(pl.List(pl.Int32)), pl.col(_ROW + "rhsvar")).alias(
+                vars_
+            ),
+            pl.concat_list(pl.col(coefs), pl.col(_ROW + "rhscoef")).alias(coefs),
+        )
     n, start = rows.height, len(model._constrs)
     _native.add_constrs(
         model._cmodel,
@@ -233,7 +251,7 @@ def _add_constr_over_all(
     terms: pl.DataFrame,
     rows: pl.DataFrame | None,
     sense: Sense | pl.Series | pl.Expr,
-    rhs: IntoColumn,
+    rhs: IntoColumn | Var,
     name: str | pl.Expr | None,
     var: str,
     coef: IntoColumn,

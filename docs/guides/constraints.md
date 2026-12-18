@@ -83,8 +83,8 @@ terms = [(x_dist, "quantity"), (x_stock, "quantity")]
 add_constrs(model, terms, factories, by=["factory", "week"], sense="<=", rhs="max_quantity")
 ```
 
-Variables that appear on the right-hand side of a mathematical formulation move to the left with a negated
-coefficient. A minimum order quantity with a binary $y_g$ per group,
+For a variable on the right-hand side, use `polarobi.var` with its index column in the rows frame.
+A minimum order quantity with a binary $y_g$ per group,
 
 $$
 \sum_{i \in g} q_i \, x_i \ge \text{moq}_g \, y_g
@@ -93,6 +93,27 @@ $$
 $$
 
 which in polarobi is:
+
+```python
+from polarobi import var
+
+y = grb(groups).add_vars(model, by="group", vtype="B", idx="y_idx", name="y")
+grb(x).add_constrs(
+    model, y, by="group", sense=">=", rhs=var("y_idx", coef="moq"), coef="quantity", name="moq"
+)
+```
+
+The RHS coefficient defaults to 1: `rhs=var("y_idx")` means $y_g$. It accepts a scalar, column name,
+expression or Series, evaluated against the rows frame before empty rows are dropped. Both
+`grb(terms).add_constrs` and module-level `add_constrs` support this. Without an explicit rows frame,
+the referenced column must be among the grouping keys.
+
+Internally the RHS variable moves left with a negated coefficient and the numeric RHS becomes zero.
+Repeated row keys still produce separate constraints, each with its own RHS variable and coefficient.
+`drop_empty` still checks the original LHS terms: an unmatched row is dropped by default, or becomes
+`0 <sense> coef * y` with `drop_empty=False`.
+
+For more general expressions on either side, an explicit negated term source still works:
 
 ```python
 add_constrs(

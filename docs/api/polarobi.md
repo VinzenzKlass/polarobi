@@ -23,3 +23,11 @@ variable families.
             - VType
         show_root_heading: false
         show_root_toc_entry: false
+
+::: polarobi._models
+    options:
+        members:
+            - var
+            - Var
+        show_root_heading: false
+        show_root_toc_entry: false
