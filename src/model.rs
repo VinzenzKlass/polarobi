@@ -242,7 +242,10 @@ pub fn merge_repeats(cbeg: &[usize], cind: &[c_int], cval: &[f64], width: usize)
     let unordered = rows()
         .position(|(start, end)| cind[start..end].windows(2).any(|pair| pair[0] >= pair[1]))?;
     // Only the suffix needs duplicate checks. For sparse batches, bound scratch space by row size.
-    if cind.len() - cbeg[unordered] < width / 16 {
+    let suffix = cind.len() - cbeg[unordered];
+    // For larger batches hashing every term costs more than initializing the dense table
+    // unless the referenced columns are very widely spread.
+    if suffix < width / 16 && (suffix <= 1024 || suffix < width / 256) {
         return merge_sparse(rows().enumerate().skip(unordered), cbeg, cind, cval);
     }
     // `seen[v]` is the last row that used column `v`, offset by one so zero means none. The
@@ -570,8 +573,9 @@ mod tests {
         let merged = merge_repeats(&[0], &long, &vec![1.0; long.len()], width).unwrap();
         assert_eq!(merged.1.len(), SCAN_ROW_LEN + 1);
         assert_eq!(merged.2[0], 2.0);
+        let end = 2 + long.len();
+        let offsets = [0, 2, end, end, end + long.len()];
         let indices = [vec![0, big], long.clone(), long, vec![big, big]].concat();
-        let offsets = [0, 2, 68, 68, 134];
         let values = vec![1.0; indices.len()];
         assert_eq!(
             merge_repeats(&offsets, &indices, &values, width),
