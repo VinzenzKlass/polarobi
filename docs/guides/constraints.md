@@ -115,6 +115,9 @@ is the same as `grb(df).add_constrs(model, ..., coef=c, var=v)`.
 When several constraint families use the same left-hand side, group the terms once with `sum`:
 
 ```python
+factories = pl.DataFrame(
+    {"factory": ["f1", "f2"], "capacity": [50.0, 80.0], "minimum": [10.0, 20.0]}
+)
 load = grb(x).sum(by="factory", coef="quantity")
 upper = load.add_constrs(model, factories, sense="<=", rhs="capacity", name="capacity")
 lower = load.add_constrs(model, factories, sense=">=", rhs="minimum", name="minimum")

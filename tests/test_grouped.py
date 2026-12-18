@@ -156,6 +156,40 @@ def test_grouping_snapshots_coefficients() -> None:
     assert expr._grouped["__polarobi_rowcoefs"].to_list() == [[2.0, 3.0]]
 
 
+@pytest.mark.parametrize("namespace", [True, False])
+def test_unkeyed_selector_uses_original_frame(namespace: bool) -> None:
+    terms = pl.DataFrame({"idx": [0, 1], "quantity": [2.0, 3.0]})
+    expr = (
+        grb(terms).sum(by=(), coef=pl.last())
+        if namespace
+        else polarobi.sum(terms, by=(), coef=pl.last())
+    )
+    assert expr._grouped["__polarobi_rowcoefs"].to_list() == [[2.0, 3.0]]
+
+
+@pytest.mark.parametrize("empty", [True, False])
+@pytest.mark.parametrize("idx", ["idx", "__polarobi_all"])
+def test_unkeyed_index_column_without_solver(
+    monkeypatch: pytest.MonkeyPatch, empty: bool, idx: str
+) -> None:
+    model = Mock(spec=gp.Model)
+    model._has_pending_deletions.return_value = False
+    model._cmodel = object()
+    model._internal_vars = [None] * 2
+    model._constrs = [None] * 3
+    native = Mock()
+    monkeypatch.setattr(_native, "add_constrs", native)
+    monkeypatch.setattr(_handles, "target", Mock(return_value={}))
+    monkeypatch.setattr(_handles, "added", Mock())
+    terms = pl.DataFrame({"idx": [0, 1], "quantity": [2.0, 3.0]})
+    expr = grb(terms.head(0) if empty else terms).sum(by=(), coef=pl.last())
+    added = expr.add_constrs(cast(gp.Model, model), sense="<=", name="total", idx=idx)
+    assert added.columns == [idx]
+    assert added[idx].dtype == pl.UInt32
+    assert added[idx].to_list() == ([] if empty else [3])
+    assert native.call_args.kwargs["names"].to_list() == ([] if empty else ["total\0"])
+
+
 @pytest.mark.parametrize("drop_empty", [True, False])
 def test_cached_insertion_without_solver(monkeypatch: pytest.MonkeyPatch, drop_empty: bool) -> None:
     """Exercise the real rows/CSR pipeline, mocking only the native model boundary."""
