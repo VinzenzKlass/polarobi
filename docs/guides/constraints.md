@@ -132,14 +132,14 @@ load = polarobi.sum([(x_dist, "quantity"), (x_stock, "quantity")], by="factory")
 load.add_constrs(model, factories, sense="<=", rhs="capacity")
 ```
 
-Both return a `GroupedExpr` with a frame of grouping keys and an immutable Rust-owned CSR cache,
-not Python expressions per constraint. Polars evaluates coefficients and groups terms; Rust reads
-those Arrow lists, merges repeated variables left to right and stores the prepared term buffers once.
-`by`, `coef` and `var` are fixed at creation. No model is modified until `add_constrs` is called.
-Insertion borrows the cached buffers for the original key order, or gathers only the selected rows
-when rows are reordered, repeated or missing, then passes them directly to Gurobi's C API. It does
-not regroup or merge the terms again. Each call adds a new family with the same row alignment,
-naming, repeated-key and `drop_empty` behavior as `add_constrs`.
+Both return a `GroupedExpr` backed by an ordinary Polars frame of grouping keys and per-key
+variable/coefficient list columns, not Python expressions per constraint. Polars evaluates
+coefficients and groups terms once; `by`, `coef` and `var` are fixed at creation. No model is
+modified until `add_constrs` is called. Ordinary and cached constraints share term preparation,
+row alignment and insertion helpers, with no Python loop per row or term. Cached insertion skips
+regrouping and uses the existing native `add_constrs` call, which reads the Arrow lists and merges
+repeated variables left to right on each insertion. Each call adds a new family with the same row
+alignment, naming, repeated-key and `drop_empty` behavior as `add_constrs`.
 Explicit rows must not contain the reserved cache-index column `__polarobi_rowgroup`; such
 inputs are rejected before any model update or insertion.
 Omit `rows` to use keys in order of first appearance. `by=()` sums all terms into one constraint, takes

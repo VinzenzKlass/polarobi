@@ -24,7 +24,7 @@ variable families.
         show_root_heading: false
         show_root_toc_entry: false
 
-`sum` groups terms without a model and returns reusable sums with Rust-owned term buffers:
+`sum` groups terms without a model and returns reusable sums backed by Polars list columns:
 
 ::: polarobi._grouped
     options:
