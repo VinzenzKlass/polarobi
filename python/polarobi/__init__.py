@@ -20,6 +20,7 @@ from polarobi._api import (
 )
 from polarobi._grouped import GroupedExpr, sum
 from polarobi._models import Var, var
+from polarobi._native import ModelIntegrityError
 
 _library.bind()
 
@@ -30,6 +31,7 @@ __all__ = [
     "GurobiFrame",
     "GroupedExpr",
     "IntoColumn",
+    "ModelIntegrityError",
     "ObjectiveSense",
     "Sense",
     "Source",

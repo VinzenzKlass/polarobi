@@ -16,14 +16,24 @@ def target(model: Any, kind: Kind) -> dict[str, Any]:
 
 def added(model: Any, kind: Kind, count: int) -> None:
     """Count `count` new elements, whose handles are registered, as live in gurobipy."""
-    if kind == "var":
-        model._livevars += count
-    else:
-        model._liveconstrs += count
+    try:
+        if kind == "var":
+            model._livevars += count
+        else:
+            model._liveconstrs += count
+    except Exception as exc:
+        raise _native.ModelIntegrityError(
+            "Gurobi modified the model but updating live counts failed; discard the model"
+        ) from exc
 
 
 def register(model: Any, kind: Kind, start: int, count: int) -> None:
     """Add handles for `count` new elements from index `start` to gurobipy's bookkeeping."""
-    handles = target(model, kind)
-    _native.register(handles["pool"], handles["cls"], model._cmodel, start, count)
+    try:
+        handles = target(model, kind)
+        _native.register(handles["pool"], handles["cls"], model._cmodel, start, count)
+    except Exception as exc:
+        raise _native.ModelIntegrityError(
+            "Gurobi modified the model but handle registration failed; discard the model"
+        ) from exc
     added(model, kind, count)
