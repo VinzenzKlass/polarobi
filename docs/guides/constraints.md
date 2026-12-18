@@ -181,6 +181,8 @@ polarobi.add_bounds(
 This is a linear bound formulation, not an indicator constraint. With finite bounds and a binary
 activation, `y=0` forces the expression to zero; `y=1` applies the given bounds. Choose bounds that
 are valid for your model. A continuous activation variable is allowed and scales the bounds linearly.
+The activation **indices** must be non-null integer values; fractional indices are rejected before
+conversion. Bounds and name expressions see only the original rows, never internal activation columns.
 
 Omit `lb` or `ub` to create only the other side. Lower bounds at negative infinity and upper bounds
 at positive infinity are omitted. Null and NaN bounds are rejected before any constraint is added.
@@ -191,7 +193,17 @@ activation indices; use `drop_empty=False` to retain them.
 The return frame contains the original rows, `bound="lb"` or `bound="ub"`, and constraint indices
 `idx`. Lower constraints come first, then upper constraints, each in rows order. The `bound` column
 is reserved. String names become `capacity_lb[f1]` and `capacity_ub[f1]`; name expressions are used
-as given for each side. Pass `idx="..."` to rename the constraint index column.
+as given for each side. Output columns must not overwrite existing rows columns. In particular, when
+the activation indices are in the usual `idx` column, choose a different output index:
+
+```python
+grb(x).add_bounds(
+    model, activation_rows, by="factory", ub="capacity", active="idx", idx="c_idx"
+)
+```
+
+This retains the activation `idx` and adds constraint indices in `c_idx`. Using `active="idx"` with
+the default output `idx` raises `ValueError` before the model is changed.
 
 
 ## A Single Constraint

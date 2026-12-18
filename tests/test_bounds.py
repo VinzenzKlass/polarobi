@@ -227,3 +227,48 @@ def test_sources_and_empty_frames_without_solver(
         assert native.call_args.args[1].to_list() == [[0, 1, 2]]
         assert native.call_args.args[2].to_list() == [[2.0, 4.0, -6.0]]
         assert native.call_args.kwargs["names"].to_list() == ["custom\0"]
+
+
+def test_selectors_use_original_rows_without_solver(fake_model: tuple[gp.Model, MagicMock]) -> None:
+    model, native = fake_model
+    terms = pl.DataFrame({"k": [1], "idx": [0]})
+    rows = pl.DataFrame({"k": [1], "idx": [3], "cap": [5.0]})
+    value = pl.sum_horizontal(pl.exclude("k", "idx"))
+    result = grb(terms).add_bounds(
+        model,
+        rows,
+        by="k",
+        lb=value,
+        ub=value,
+        active="idx",
+        idx="c_idx",
+        name=value.cast(pl.String),
+    )
+    assert native.call_args.args[2].to_list() == [[1.0, -5.0], [1.0, -5.0]]
+    assert native.call_args.kwargs["names"].to_list() == ["5.0\0", "5.0\0"]
+    assert result["idx"].to_list() == [3, 3]
+    assert result["c_idx"].to_list() == [0, 1]
+
+
+@pytest.mark.parametrize("idx", ["idx", "k", "cap", "bound"])
+def test_output_collisions_without_solver(fake_model: tuple[gp.Model, MagicMock], idx: str) -> None:
+    model, native = fake_model
+    terms = pl.DataFrame({"k": [1], "idx": [0]})
+    rows = pl.DataFrame({"k": [1], "idx": [3], "cap": [5.0]})
+    with pytest.raises(ValueError, match="reserved|already exists"):
+        grb(terms).add_bounds(model, rows, by="k", ub="cap", active="idx", idx=idx)
+    native.assert_not_called()
+    cast(MagicMock, model)._has_pending_deletions.assert_not_called()
+
+
+@pytest.mark.parametrize("activation", [3.5, float("nan"), float("inf"), None])
+def test_invalid_activation_without_solver(
+    fake_model: tuple[gp.Model, MagicMock], activation: float | None
+) -> None:
+    model, native = fake_model
+    terms = pl.DataFrame({"k": [1], "idx": [0]})
+    rows = pl.DataFrame({"k": [1], "y_idx": [activation]})
+    with pytest.raises(ValueError, match="activation indices"):
+        grb(terms).add_bounds(model, rows, by="k", ub=5.0, active="y_idx")
+    native.assert_not_called()
+    cast(MagicMock, model)._has_pending_deletions.assert_not_called()

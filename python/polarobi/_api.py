@@ -254,14 +254,16 @@ def add_bounds(
     :param rows: Bounds and optional activation indices, one row per bounded expression.
         Repeated keys create separate constraints with their own bounds and activation.
     :param by: Nonempty key columns matching terms to rows.
-    :param lb: Lower bounds evaluated against rows; None omits lower constraints.
-    :param ub: Upper bounds evaluated against rows; None omits upper constraints.
-    :param active: Optional variable-index column in rows.
-    :param name: Constraint names; string prefixes get `_lb` and `_ub` suffixes.
+    :param lb: Lower bounds evaluated against original rows; None omits lower constraints.
+    :param ub: Upper bounds evaluated against original rows; None omits upper constraints.
+    :param active: Optional variable-index column in rows, containing non-null integer values.
+    :param name: Constraint names evaluated against original rows; string prefixes get
+        `_lb` and `_ub` suffixes.
     :param var: Variable-index column for a single terms frame.
     :param coef: Term coefficients for a single terms frame.
     :param drop_empty: Drop rows with no matching expression terms, even with activation.
-    :param idx: Output constraint-index column.
+    :param idx: Output constraint-index column, which must not already exist in rows.
+        Use `idx="c_idx"` when rows carries activation indices in `idx`.
     :return: Rows with `bound` (`lb` or `ub`) and `idx`, lower constraints first.
         Infinite lower/upper bounds in the unbounded direction are omitted.
     """
@@ -272,17 +274,25 @@ def add_bounds(
         raise ValueError("add_bounds needs at least one of lb or ub")
     if "bound" in rows.columns or idx == "bound":
         raise ValueError("'bound' is reserved for the bound side in add_bounds")
+    if idx in rows.columns:
+        raise ValueError(f"output index column {idx!r} already exists in rows")
     if not isinstance(terms, pl.DataFrame):
         terms, var, coef = _concat_sources(terms, by), _ROW + "var", _ROW + "coef"
     term_var, term_coef = _ROW + "var", _ROW + "coef"
     terms = terms.select(
         *by, pl.col(var).alias(term_var), _expr(coef).cast(pl.Float64).alias(term_coef)
     )
+    activation: pl.Series | None = None
     if active is not None:
-        activation = _column(rows, pl.col(active), pl.Int32)
+        activation = rows.get_column(active)
         if activation.has_nulls():
             raise ValueError("activation indices must not contain nulls")
-        rows = rows.with_columns(activation.alias(_ROW + "active"))
+        if (
+            activation.dtype.is_float()
+            and ((activation != activation.floor()) | ~activation.is_finite()).any()
+        ):
+            raise ValueError("activation indices must contain finite integer values")
+        activation = activation.cast(pl.Int32)
     frames: list[pl.DataFrame] = []
     for side, value, sense in (("lb", lb, ">="), ("ub", ub, "<=")):
         if value is None:
@@ -295,6 +305,7 @@ def add_bounds(
             bounds.alias(_ROW + "rhs"),
             pl.lit(side).alias("bound"),
             pl.lit(sense).alias(_ROW + "sense"),
+            *(() if activation is None else (activation.alias(_ROW + "active"),)),
             *(() if names is None else (names.str.strip_suffix(_NUL).alias(_ROW + "name"),)),
         )
         frame = frame.filter(

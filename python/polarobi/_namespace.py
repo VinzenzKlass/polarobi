@@ -136,9 +136,10 @@ class GurobiFrame:
     ) -> pl.DataFrame:
         """Add row bounds on grouped terms; see :func:`polarobi.add_bounds`.
 
-        Bounds are evaluated against `rows`. Optional `active` names its activation
-        variable-index column. Repeated keys retain separate bounds and activations.
+        Bounds and names are evaluated against original `rows`. Optional `active` names its
+        activation variable-index column. Repeated keys retain separate bounds and activations.
         Returns rows with `bound` (`lb` or `ub`) and constraint indices `idx`.
+        Output columns must not already exist in rows; use `idx="c_idx"` with `active="idx"`.
         """
         return _api.add_bounds(
             model,
