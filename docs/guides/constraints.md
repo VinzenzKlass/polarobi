@@ -97,7 +97,7 @@ which in polarobi is:
 ```python
 from polarobi import var
 
-y = grb(groups).add_vars(model, by="group", vtype="B", idx="y_idx", name="y")
+y = grb(groups).add_vars(model, by=("group",), vtype="B", idx="y_idx", name="y")
 grb(x).add_constrs(
     model, y, by="group", sense=">=", rhs=var("y_idx", coef="moq"), coef="quantity", name="moq"
 )
@@ -117,7 +117,7 @@ For more general expressions on either side, an explicit negated term source sti
 
 ```python
 add_constrs(
-    model, [(x, "quantity"), (y, -pl.col("moq"))], by="group", sense=">=", rhs=0.0, name="moq"
+    model, [(x, "quantity"), (y, -pl.col("moq"), "y_idx")], by="group", sense=">=", rhs=0.0, name="moq"
 )
 ```
 
@@ -133,9 +133,10 @@ is the same as `grb(df).add_constrs(model, ..., coef=c, var=v)`.
 
 ## Rows
 
-Without a rows frame, there is one constraint per distinct key in the terms, in order of first appearance, and
-`sense`, `rhs` and `name` can only be the same for all of them. Pass a rows frame to vary them per constraint, or to
-control which constraints exist and in which order:
+Without a rows frame, there is one constraint per distinct key in the terms, in order of first appearance.
+`sense`, `rhs` and `name` must be constant or computable from those grouping keys; a Series must line up
+with the inferred rows. Pass a rows frame to use other per-constraint data, or to control which
+constraints exist and in which order:
 
 $$
 \sum_{i \in f} \text{quantity}_i \, x_i \le \text{capacity}_f \qquad \forall f \in \text{factories}
@@ -167,9 +168,12 @@ rows = pl.DataFrame({"factory": ["f1", "f2"], "bound": [10.0, 80.0], "kind": [">
 grb(x).add_constrs(model, rows, by="factory", sense=pl.col("kind"), rhs="bound", coef="quantity")
 ```
 
-`rhs` takes the same forms as `coef`: a scalar, a column name, an expression or a Series. Expressions and column
-names are evaluated against the rows frame, and a Series lines up with the rows frame as you pass it, before empty
-rows are dropped.
+For a numeric right-hand side, `rhs` takes the same forms as `coef`: a scalar, a column name,
+an expression or a Series. `rhs=var("y_idx", coef="moq")` instead references a variable-index column
+and its coefficient (default 1). Expressions and column names are evaluated against the explicit or
+inferred rows frame, and a Series lines up with that frame before empty rows are dropped. Without an
+explicit rows frame, the RHS variable-index column and any columns used by its coefficient must be
+grouping keys. Fractional RHS variable indices are rejected rather than truncated.
 
 
 ## A Single Constraint

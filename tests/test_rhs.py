@@ -14,8 +14,13 @@ from polarobi import _handles, _native
 @pytest.mark.parametrize("module_api", (False, True))
 @pytest.mark.parametrize("drop_empty", (False, True))
 @pytest.mark.parametrize("empty_terms", (False, True))
+@pytest.mark.parametrize("rhs_dtype", (pl.Int64, pl.Float64))
 def test_variable_rhs_prepared_rows(
-    monkeypatch: pytest.MonkeyPatch, module_api: bool, drop_empty: bool, empty_terms: bool
+    monkeypatch: pytest.MonkeyPatch,
+    module_api: bool,
+    drop_empty: bool,
+    empty_terms: bool,
+    rhs_dtype: type[pl.Int64] | type[pl.Float64],
 ) -> None:
     """Check row assembly without needing a licensed Gurobi environment."""
     calls: list[pl.DataFrame] = []
@@ -55,7 +60,8 @@ def test_variable_rhs_prepared_rows(
     if empty_terms:
         terms = terms.clear()
     rows = pl.DataFrame(
-        {"key": ["a", "missing", None, "a"], "y_idx": [3, 4, 5, 4], "moq": [5.0, 6.0, 7.0, 8.0]}
+        {"key": ["a", "missing", None, "a"], "y_idx": [3, 4, 5, 4], "moq": [5.0, 6.0, 7.0, 8.0]},
+        schema_overrides={"y_idx": rhs_dtype},
     )
     rhs = polarobi.var("y_idx", coef=rows.get_column("moq"))
     if module_api:
@@ -83,6 +89,26 @@ def test_variable_rhs_prepared_rows(
 
 
 @pytest.mark.parametrize("module_api", (False, True))
+@pytest.mark.parametrize("rhs_index", (1.9, -0.5))
+def test_variable_rhs_fractional_indices_model_free(
+    monkeypatch: pytest.MonkeyPatch, module_api: bool, rhs_index: float
+) -> None:
+    def unexpected_add(*args: object, **kwargs: object) -> None:
+        pytest.fail("fractional RHS indices must be rejected before the native call")
+
+    monkeypatch.setattr(_native, "add_constrs", unexpected_add)
+    model = cast(gp.Model, SimpleNamespace(_has_pending_deletions=lambda: False))
+    terms = pl.DataFrame({"key": ["a"], "idx": pl.Series([0], dtype=pl.UInt32)})
+    rows = pl.DataFrame({"key": ["a"], "y_idx": [rhs_index]})
+    rhs = polarobi.var("y_idx")
+    with pytest.raises(ValueError, match="RHS variable indices must be integers"):
+        if module_api:
+            polarobi.add_constrs(model, (terms,), rows, by="key", sense="<=", rhs=rhs)
+        else:
+            grb(terms).add_constrs(model, rows, by="key", sense="<=", rhs=rhs)
+
+
+@pytest.mark.parametrize("module_api", (False, True))
 @pytest.mark.parametrize("drop_empty", (False, True))
 @pytest.mark.parametrize("coef_kind", ("default", "scalar", "column", "expr", "series"))
 def test_variable_rhs(module_api: bool, drop_empty: bool, coef_kind: str) -> None:
@@ -95,7 +121,7 @@ def test_variable_rhs(module_api: bool, drop_empty: bool, coef_kind: str) -> Non
             model, by=(), name=pl.lit("x")
         )
         y = grb(pl.DataFrame({"key": ["a", "missing", None], "moq": [5.0, 6.0, 7.0]})).add_vars(
-            model, by="key", idx="y_idx", name="y"
+            model, by=("key",), idx="y_idx", name="y"
         )
         # Repeated keys use different RHS variables and different coefficients. The unmatched
         # row is in the middle, so a Series must be evaluated before it is dropped.

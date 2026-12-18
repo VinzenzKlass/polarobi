@@ -194,8 +194,11 @@ def add_constrs(
     # (polars simplifies `x + 0.0` to `x`, so that does not work here).
     names = _names(rows, name, by)
     if isinstance(rhs, Var):
+        rhs_index = rows.get_column(rhs.column)
+        if rhs_index.dtype.is_float() and (rhs_index != rhs_index.floor()).any():
+            raise ValueError("RHS variable indices must be integers")
         rows = rows.with_columns(
-            _column(rows, rhs.column, pl.Int32).alias(_ROW + "rhsvar"),
+            rhs_index.cast(pl.Int32).alias(_ROW + "rhsvar"),
             (-_column(rows, rhs.coef, pl.Float64)).alias(_ROW + "rhscoef"),
         )
         bound = _column(rows, 0.0, pl.Float64)
