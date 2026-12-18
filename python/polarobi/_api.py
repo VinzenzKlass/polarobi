@@ -10,6 +10,7 @@ type IntoColumn = pl.Series | pl.Expr | str | float | int
 type Coef = IntoColumn
 type Sense = Literal["<", "<=", ">", ">=", "=", "=="]
 type Source = pl.DataFrame | tuple[pl.DataFrame, Coef] | tuple[pl.DataFrame, Coef, str]
+type ObjectiveSense = Literal["max", "min"]
 type VType = Literal["C", "B", "I", "S", "N"]
 
 _SENSE = {
@@ -226,6 +227,49 @@ def add_constrs(
     _handles.added(model, "constr", n)
     hidden = [c for c in rows.columns if c.startswith(_ROW)]
     return rows.drop(hidden).with_columns(_index(start, n).alias(idx))
+
+
+def set_objective(
+    model: gp.Model,
+    terms: pl.DataFrame | Sequence[Source],
+    *,
+    sense: ObjectiveSense = "max",
+    var: str = "idx",
+    coef: IntoColumn = 1.0,
+) -> None:
+    """
+    Replace the model's objective with the linear sum of `terms`.
+
+    `terms` accepts one DataFrame or a sequence of term sources
+    (`frame`, `(frame, coef)` or `(frame, coef, var)`). Repeated variable indices are allowed and
+    their coefficients are summed. Variables not present in the terms get a zero coefficient.
+    Previous constant and quadratic objective terms are removed. An empty frame clears the
+    objective.
+    Does not call `model.update()`, unless the model has pending deletions.
+
+    :param model: The Gurobi model whose objective to replace.
+    :param terms: Objective terms as one DataFrame or multiple term sources.
+    :param sense: Objective sense: `"max"` or `"min"`.
+    :param var: Column name for variable indices when `terms` is a single DataFrame.
+    :param coef: Coefficient for each term when `terms` is a single DataFrame.
+    """
+    if sense not in ("max", "min"):
+        raise ValueError('sense must be "max" or "min"')
+    if not isinstance(terms, pl.DataFrame):
+        terms, var, coef = _concat_sources(terms, ()), _ROW + "var", _ROW + "coef"
+    _sync(model)
+    objective = gp.LinExpr()
+    if terms.height:
+        indices = _indices(_column(terms, var, pl.Int32))
+        if (
+            indices.null_count()
+            or (indices < 0).any()
+            or (indices >= len(model._internal_vars)).any()
+        ):
+            raise ValueError("objective variable indices must refer to variables in the model")
+        coefficients = _column(terms, coef, pl.Float64)
+        objective.addTerms(coefficients.to_list(), handles(model, indices, kind="var"))
+    model.setObjective(objective, gp.GRB.MAXIMIZE if sense == "max" else gp.GRB.MINIMIZE)
 
 
 def _add_constr_over_all(

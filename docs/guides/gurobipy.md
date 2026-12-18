@@ -78,8 +78,21 @@ before the removal, however, are not updated. See [Indices After Removals](attri
 ## Objectives and Model Settings
 
 Objective coefficients set with `obj=` in [`add_vars`](variables.md#bounds-and-objective) are part of the model's
-linear objective, just like `obj=` in gurobipy. Everything about the model as a whole, such as the objective sense,
-parameters and `setObjective` for objectives that are easier to write as expressions, stays with gurobipy:
+linear objective, just like `obj=` in gurobipy. To replace the objective with a sum over one or more frames, use
+[`polarobi.set_objective`](../api/polarobi.md#polarobi._api.set_objective):
+
+```python
+polarobi.set_objective(model, [(shipments, "revenue"), (shortage, -pl.col("penalty"))], sense="max")
+```
+
+Each source is a frame (coefficient `1.0`, variable column `idx`), `(frame, coef)` or `(frame, coef, var)`.
+Coefficients accept scalars, column names, expressions and Series, evaluated against each source. For a single
+frame, pass `coef=` and `var=` directly. Repeated variable indices have their coefficients summed.
+The default sense is `"max"`; use `"min"` to minimize. Each call replaces the entire objective, including old
+coefficients on variables omitted from the terms, the constant and quadratic terms. An empty frame clears it.
+The function leaves pending additions lazy, updating only if the model has pending deletions.
+
+Model settings and objectives that are easier to write as gurobipy expressions still work as usual:
 
 ```python
 model.ModelSense = gp.GRB.MAXIMIZE
