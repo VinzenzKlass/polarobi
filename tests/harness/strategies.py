@@ -207,6 +207,7 @@ def add_constrs_specs(draw: st.DrawFn, num_vars: int) -> AddConstrs:
         coef=coef,
         drop_empty=draw(st.booleans()),
         idx=draw(st.sampled_from(["idx", "row"])),
+        cached=draw(st.booleans()),
     )
 
 
