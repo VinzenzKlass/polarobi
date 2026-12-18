@@ -167,8 +167,10 @@ row alignment and insertion helpers, with no Python loop per row or term. Cached
 regrouping and uses the existing native `add_constrs` call, which reads the Arrow lists and merges
 repeated variables left to right on each insertion. Each call adds a new family with the same row
 alignment, naming, repeated-key and `drop_empty` behavior as `add_constrs`.
-Explicit rows must not contain the reserved cache-index column `__polarobi_rowgroup`; such
-inputs are rejected before any model update or insertion.
+Rows must not contain the exact reserved helper columns `__polarobi_rowvars`,
+`__polarobi_rowcoefs`, `__polarobi_rowsense`, `__polarobi_rowrhs` or `__polarobi_rowname`;
+conflicts are rejected before any model update or insertion. Other columns, including
+`__polarobi_rowgroup`, are allowed and preserved in the returned rows.
 Omit `rows` to use keys in order of first appearance. `by=()` sums all terms into one constraint, takes
 no explicit rows frame and uses a plain name; empty terms produce no constraints.
 
