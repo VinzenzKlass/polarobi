@@ -154,7 +154,11 @@ rows are dropped.
 ## Bounds and Activation
 
 `add_bounds` adds lower and/or upper constraints on the same grouped expression. Bounds accept
-scalars, column names, expressions or Series, evaluated against the required rows frame:
+scalars, column names, expressions or Series, evaluated against the required rows frame.
+
+Polars groups and joins the input frames. Native Rust reads the Arrow lists and bound columns,
+expands both sides and activation terms in bulk, and adds the family through one Gurobi C API call.
+No Python object is created per expression term.
 
 ```python
 bounds = grb(x).add_bounds(
@@ -168,13 +172,25 @@ With `active="y_idx"`, the rows frame also holds the index of an activation vari
 ```python
 y = grb(factories).add_vars(model, by=("factory",), vtype="B", idx="y_idx")
 bounds = grb(x).add_bounds(
-    model, y, by="factory", lb="minimum", ub="capacity", active="y_idx", coef="quantity", name="capacity"
+    model,
+    y,
+    by="factory",
+    lb="minimum",
+    ub="capacity",
+    active="y_idx",
+    coef="quantity",
+    name="capacity",
 )
 
 # Several variable families use the same source forms as add_constrs:
 polarobi.add_bounds(
-    model, [(x_dist, "quantity"), (x_stock, "quantity")], y,
-    by="factory", lb="minimum", ub="capacity", active="y_idx"
+    model,
+    [(x_dist, "quantity"), (x_stock, "quantity")],
+    y,
+    by="factory",
+    lb="minimum",
+    ub="capacity",
+    active="y_idx",
 )
 ```
 
@@ -198,9 +214,7 @@ as given for each side. Output columns must not overwrite existing rows columns.
 the activation indices are in the usual `idx` column, choose a different output index:
 
 ```python
-grb(x).add_bounds(
-    model, activation_rows, by="factory", ub="capacity", active="idx", idx="c_idx"
-)
+grb(x).add_bounds(model, activation_rows, by="factory", ub="capacity", active="idx", idx="c_idx")
 ```
 
 This retains the activation `idx` and adds constraint indices in `c_idx`. Using `active="idx"` with

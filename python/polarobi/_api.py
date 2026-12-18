@@ -283,7 +283,9 @@ def add_bounds(
         terms, var, coef = _concat_sources(terms, by), _ROW + "var", _ROW + "coef"
     term_var, term_coef = _ROW + "var", _ROW + "coef"
     terms = terms.select(
-        *by, pl.col(var).alias(term_var), _expr(coef).cast(pl.Float64).alias(term_coef)
+        *by,
+        _indices(terms.get_column(var)).alias(term_var),
+        _expr(coef).cast(pl.Float64).alias(term_coef),
     )
     activation: pl.Series | None = None
     if active is not None:
@@ -293,64 +295,53 @@ def add_bounds(
         if not activation.dtype.is_integer():
             raise ValueError("activation indices must have integer dtype")
         activation = activation.cast(pl.Int32)
-    frames: list[pl.DataFrame] = []
-    for side, value, sense in (("lb", lb, ">="), ("ub", ub, "<=")):
-        if value is None:
-            continue
-        bounds = _column(rows, value, pl.Float64)
-        if bounds.has_nulls() or bounds.is_nan().any():
+    lower = _optional_column(rows, lb, pl.Float64)
+    upper = _optional_column(rows, ub, pl.Float64)
+    for bounds in (lower, upper):
+        if bounds is not None and (bounds.has_nulls() or bounds.is_nan().any()):
             raise ValueError("bounds must not contain nulls or NaN")
-        names = _names(rows, f"{name}_{side}" if isinstance(name, str) else name, by)
-        frame = rows.with_columns(
-            bounds.alias(_ROW + "rhs"),
-            pl.lit(side).alias("bound"),
-            pl.lit(sense).alias(_ROW + "sense"),
-            *(() if activation is None else (activation.alias(_ROW + "active"),)),
-            *(() if names is None else (names.str.strip_suffix(_NUL).alias(_ROW + "name"),)),
-        )
-        frame = frame.filter(
-            pl.col(_ROW + "rhs") > -_INFINITY if side == "lb" else pl.col(_ROW + "rhs") < _INFINITY
-        )
-        frames.append(frame)
-    bounded = pl.concat(frames).with_row_index(_ROW)
-    if drop_empty:
-        bounded = bounded.join(
-            terms.select(by).unique(maintain_order=True),
-            on=by,
-            how="inner",
-            maintain_order="left",
-            nulls_equal=True,
-        )
-    expanded = (
-        bounded.select(_ROW, *by)
-        .join(terms, on=by, how="inner", maintain_order="left", nulls_equal=True)
-        .select(_ROW, term_var, term_coef)
+    lower_names = _names(rows, f"{name}_lb" if isinstance(name, str) else name, by)
+    upper_names = _names(rows, f"{name}_ub" if isinstance(name, str) else name, by)
+    columns = {
+        "lb": lower,
+        "ub": upper,
+        "active": activation,
+        "lb_names": lower_names,
+        "ub_names": upper_names,
+    }
+    rows = rows.with_columns(
+        *(column.alias(_ROW + key) for key, column in columns.items() if column is not None)
     )
-    if active is not None:
-        expanded = pl.concat(
-            (
-                expanded,
-                bounded.select(
-                    _ROW,
-                    pl.col(_ROW + "active").alias(term_var),
-                    (-pl.col(_ROW + "rhs")).alias(term_coef),
-                ),
-            ),
-            how="vertical_relaxed",
+    grouped = terms.group_by(by, maintain_order=True).agg(term_var, term_coef)
+    rows = rows.join(
+        grouped,
+        on=by,
+        how="inner" if drop_empty else "left",
+        maintain_order="left",
+        nulls_equal=True,
+    )
+    if not drop_empty:
+        rows = rows.with_columns(pl.col(term_var).fill_null([]), pl.col(term_coef).fill_null([]))
+    _sync(model)
+    prepared = _native.prepare_bounds(
+        rows.get_column(term_var),
+        rows.get_column(term_coef),
+        len(model._internal_vars),
+        **{
+            key: None if column is None else rows.get_column(_ROW + key)
+            for key, column in columns.items()
+        },
+    )
+    positions, sides = pl.Series(prepared.rows), pl.Series(prepared.side)
+    n, start = positions.len(), len(model._constrs)
+    _native.add_bounds(model._cmodel, prepared, **_handles.target(model, "constr"))
+    _handles.added(model, "constr", n)
+    return (
+        rows.drop(column for column in rows.columns if column.startswith(_ROW))
+        .select(pl.all().gather(positions))
+        .with_columns(
+            sides.replace_strict({0: "lb", 1: "ub"}).alias("bound"), _index(start, n).alias(idx)
         )
-        bounded = bounded.with_columns(pl.lit(0.0).alias(_ROW + "rhs"))
-    return add_constrs(
-        model,
-        expanded,
-        bounded,
-        by=_ROW,
-        sense=pl.col(_ROW + "sense"),
-        rhs=_ROW + "rhs",
-        name=None if name is None else pl.col(_ROW + "name"),
-        var=term_var,
-        coef=term_coef,
-        drop_empty=False,
-        idx=idx,
     )
 
 

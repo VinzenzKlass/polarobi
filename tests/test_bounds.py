@@ -35,7 +35,7 @@ def fake_model(monkeypatch: pytest.MonkeyPatch) -> tuple[gp.Model, MagicMock]:
     fake._constrs = []
     fake._liveconstrs = 0
     native = MagicMock()
-    monkeypatch.setattr(_native, "add_constrs", native)
+    monkeypatch.setattr(_native, "add_bounds", native)
     return cast(gp.Model, fake), native
 
 
@@ -187,8 +187,9 @@ def test_frame_construction_without_solver(
     keys = ["a", "a"] if drop_empty else ["missing", "a", "a"]
     assert result["k"].to_list() == keys * 2
     assert result.columns == [*rows.columns, "bound", "idx"]
-    args = native.call_args.args
-    indices, coefficients, senses, rhs = (s.to_list() for s in args[1:5])
+    prepared = native.call_args.args[1]
+    indices, coefficients = _prepared_rows(prepared)
+    senses, rhs = pl.Series(prepared.senses).to_list(), pl.Series(prepared.rhs).to_list()
     assert senses == [ord(">")] * len(keys) + [ord("<")] * len(keys)
     assert rhs == (
         [0.0] * len(keys) * 2
@@ -201,7 +202,7 @@ def test_frame_construction_without_solver(
     else:
         assert indices[-1] == [0, 1]
         assert coefficients[-1] == [1.0, 1.0]
-    assert native.call_args.kwargs["names"].to_list()[-1] == "cap_ub[a]\0"
+    assert pl.Series(prepared.names).to_list()[-1] == "cap_ub[a]\0"
 
 
 @pytest.mark.parametrize("empty", ["terms", "rows", "infinite", "none"])
@@ -228,9 +229,9 @@ def test_sources_and_empty_frames_without_solver(
     )
     assert result.height == (1 if empty == "none" else 0)
     if empty == "none":
-        assert native.call_args.args[1].to_list() == [[0, 1, 2]]
-        assert native.call_args.args[2].to_list() == [[2.0, 4.0, -6.0]]
-        assert native.call_args.kwargs["names"].to_list() == ["custom\0"]
+        prepared = native.call_args.args[1]
+        assert _prepared_rows(prepared) == ([[0, 1, 2]], [[2.0, 4.0, -6.0]])
+        assert pl.Series(prepared.names).to_list() == ["custom\0"]
 
 
 def test_selectors_use_original_rows_without_solver(fake_model: tuple[gp.Model, MagicMock]) -> None:
@@ -248,8 +249,9 @@ def test_selectors_use_original_rows_without_solver(fake_model: tuple[gp.Model, 
         idx="c_idx",
         name=value.cast(pl.String),
     )
-    assert native.call_args.args[2].to_list() == [[1.0, -5.0], [1.0, -5.0]]
-    assert native.call_args.kwargs["names"].to_list() == ["5.0\0", "5.0\0"]
+    prepared = native.call_args.args[1]
+    assert _prepared_rows(prepared)[1] == [[1.0, -5.0], [1.0, -5.0]]
+    assert pl.Series(prepared.names).to_list() == ["5.0\0", "5.0\0"]
     assert result["idx"].to_list() == [3, 3]
     assert result["c_idx"].to_list() == [0, 1]
 
@@ -308,3 +310,43 @@ def test_reserved_output_index_without_solver(fake_model: tuple[gp.Model, MagicM
         grb(terms).add_bounds(model, rows, by="k", ub=5.0, idx="__polarobi_rowc_idx")
     native.assert_not_called()
     cast(MagicMock, model)._has_pending_deletions.assert_not_called()
+
+
+@pytest.mark.parametrize("layout", ["sliced", "chunked"])
+def test_native_arrow_expansion_without_solver(layout: str) -> None:
+    vars_ = pl.Series("vars", [[0, 1], [], [2]], dtype=pl.List(pl.Int32))
+    coefs = pl.Series("coefs", [[1.0, 2.0], [], [3.0]], dtype=pl.List(pl.Float64))
+    if layout == "sliced":
+        vars_ = pl.concat((vars_, vars_)).slice(3, 3)
+        coefs = pl.concat((coefs, coefs)).slice(3, 3)
+    else:
+        vars_ = pl.concat((vars_.head(1), vars_.tail(2)), rechunk=False)
+        coefs = pl.concat((coefs.head(1), coefs.tail(2)), rechunk=False)
+    prepared = _native.prepare_bounds(
+        vars_,
+        coefs,
+        6,
+        lb=pl.Series([float("-inf"), 1.0, 2.0]),
+        ub=pl.Series([5.0, float("inf"), 6.0]),
+        active=pl.Series([3, 4, 5], dtype=pl.UInt32),
+        lb_names=pl.Series(["lb[a]\0", "lb[b]\0", "lb[c]\0"]),
+        ub_names=pl.Series(["ub[a]\0", "ub[b]\0", "ub[c]\0"]),
+    )
+    assert pl.Series(prepared.rows).to_list() == [1, 2, 0, 2]
+    assert pl.Series(prepared.side).to_list() == [0, 0, 1, 1]
+    assert _prepared_rows(prepared) == (
+        [[4], [2, 5], [0, 1, 3], [2, 5]],
+        [[-1.0], [3.0, -2.0], [1.0, 2.0, -5.0], [3.0, -6.0]],
+    )
+    assert pl.Series(prepared.names).to_list() == ["lb[b]\0", "lb[c]\0", "ub[a]\0", "ub[c]\0"]
+
+
+def _prepared_rows(prepared: _native.PreparedBounds) -> tuple[list[list[int]], list[list[float]]]:
+    offsets = pl.Series(prepared.offsets).to_list()
+    indices = pl.Series(prepared.indices).to_list()
+    coefficients = pl.Series(prepared.coefficients).to_list()
+    ends = [*offsets[1:], len(indices)] if offsets else []
+    return (
+        [indices[start:end] for start, end in zip(offsets, ends, strict=True)],
+        [coefficients[start:end] for start, end in zip(offsets, ends, strict=True)],
+    )

@@ -129,19 +129,15 @@ def test_add_bounds(
         rows = keys.select("i").unique(maintain_order=True)
         if active is not None:
             rows = grb(rows).add_vars(model, by=("i",), vtype="B", idx=active)
-        return (model, x, rows), {}
+        sources = [(x.filter(pl.col("j") < 5), "cost"), (x.filter(pl.col("j") >= 5), "cost")]
+        return (model, x, rows, sources), {}
 
-    def add(model: gp.Model, x: pl.DataFrame, rows: pl.DataFrame) -> None:
+    def add(
+        model: gp.Model, x: pl.DataFrame, rows: pl.DataFrame, sources: list[polarobi.Source]
+    ) -> None:
         if multi_source:
             polarobi.add_bounds(
-                model,
-                [(x.filter(pl.col("j") < 5), "cost"), (x.filter(pl.col("j") >= 5), "cost")],
-                rows,
-                by="i",
-                lb=1.0,
-                ub=10.0,
-                active=active,
-                name="bounds",
+                model, sources, rows, by="i", lb=1.0, ub=10.0, active=active, name="bounds"
             )
         else:
             grb(x).add_bounds(

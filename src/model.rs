@@ -20,7 +20,7 @@ use crate::handles::{GurobiCall, with_handles};
 use crate::{columns, gurobi};
 
 /// The `GRBmodel*` behind gurobipy's `Model._cmodel` capsule.
-fn model_ptr(cmodel: &Bound<'_, PyAny>) -> PyResult<*mut GrbModel> {
+pub(crate) fn model_ptr(cmodel: &Bound<'_, PyAny>) -> PyResult<*mut GrbModel> {
     let ptr = unsafe { pyo3::ffi::PyCapsule_GetPointer(cmodel.as_ptr(), ptr::null()) };
     if ptr.is_null() {
         return Err(PyErr::take(cmodel.py())
@@ -29,7 +29,7 @@ fn model_ptr(cmodel: &Bound<'_, PyAny>) -> PyResult<*mut GrbModel> {
     Ok(ptr.cast())
 }
 
-fn c_int_len(name: &str, n: usize) -> PyResult<c_int> {
+pub(crate) fn c_int_len(name: &str, n: usize) -> PyResult<c_int> {
     c_int::try_from(n)
         .map_err(|_| PyValueError::new_err(format!("too many {name} for one call: {n}")))
 }
@@ -330,6 +330,13 @@ where
 pub struct ArrowArray {
     field: FieldRef,
     array: ArrayRef,
+}
+
+impl ArrowArray {
+    pub(crate) fn new(name: &str, array: ArrayRef) -> Self {
+        let field = Arc::new(Field::new(name, array.data_type().clone(), false));
+        Self { field, array }
+    }
 }
 
 #[pymethods]

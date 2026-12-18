@@ -2,6 +2,7 @@ from typing import cast
 from unittest.mock import MagicMock
 
 import gurobipy as gp
+import polars as pl
 import pytest
 from hypothesis import given
 from polarobi import _native
@@ -21,7 +22,7 @@ def test_bounds_harness_without_solver(spec: AddBounds) -> None:
         native_model._constrs = []
         native_model._liveconstrs = 0
         added = MagicMock()
-        patch.setattr(_native, "add_constrs", added)
+        patch.setattr(_native, "add_bounds", added)
         reference_model = MagicMock()
         variables = [MagicMock(index=i) for i in range(6)]
         reference_model.getVars.return_value = variables
@@ -41,13 +42,20 @@ def test_bounds_harness_without_solver(spec: AddBounds) -> None:
         want = reference.add_bounds(cast(gp.Model, reference_model), spec)
         got = native.add_bounds(cast(gp.Model, native_model), spec)
         assert_frame_equal(got, want)
-        args = added.call_args.args
-        indices, coefficients, senses, rhs = (series.to_list() for series in args[1:5])
-        names = added.call_args.kwargs["names"]
-        assert len(reference_model.addLConstr.call_args_list) == len(indices)
+        prepared = added.call_args.args[1]
+        offsets = pl.Series(prepared.offsets).to_list()
+        indices = pl.Series(prepared.indices).to_list()
+        coefficients = pl.Series(prepared.coefficients).to_list()
+        senses = pl.Series(prepared.senses).to_list()
+        rhs = pl.Series(prepared.rhs).to_list()
+        names = None if prepared.names is None else pl.Series(prepared.names).to_list()
+        ends = [*offsets[1:], len(indices)] if offsets else []
+        assert len(reference_model.addLConstr.call_args_list) == len(offsets)
         for i, call in enumerate(reference_model.addLConstr.call_args_list):
             summed: dict[int, float] = {}
-            for column, coefficient in zip(indices[i], coefficients[i], strict=True):
+            for column, coefficient in zip(
+                indices[offsets[i] : ends[i]], coefficients[offsets[i] : ends[i]], strict=True
+            ):
                 summed[column] = summed.get(column, 0.0) + coefficient
             assert summed == {variable.index: coefficient for coefficient, variable in call.args[0]}
             assert senses[i] == ord(call.args[1])
