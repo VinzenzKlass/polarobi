@@ -168,7 +168,8 @@ regrouping and uses the existing native `add_constrs` call, which reads the Arro
 repeated variables left to right on each insertion. Each call adds a new family with the same row
 alignment, naming, repeated-key and `drop_empty` behavior as `add_constrs`.
 Rows must not contain the exact reserved helper columns `__polarobi_rowvars`,
-`__polarobi_rowcoefs`, `__polarobi_rowsense`, `__polarobi_rowrhs` or `__polarobi_rowname`;
+`__polarobi_rowcoefs`, `__polarobi_rowsense`, `__polarobi_rowrhs`, `__polarobi_rowrhsvar`,
+`__polarobi_rowrhscoef` or `__polarobi_rowname`;
 conflicts are rejected before any model update or insertion. Other columns, including
 `__polarobi_rowgroup`, are allowed and preserved in the returned rows.
 Omit `rows` to use keys in order of first appearance. `by=()` sums all terms into one constraint, takes
