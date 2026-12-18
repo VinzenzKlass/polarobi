@@ -121,7 +121,13 @@ polarobi.add_constrs(model, [(x_a, "qty"), (x_b, "qty")], by="factory", sense="<
 # One RHS variable per constraint row: sum(q*x) >= moq*y.
 # y contains group, moq and the integer variable index y_idx.
 grb(x).add_constrs(
-    model, y, by="group", coef="quantity", sense=">=", rhs=polarobi.var("y_idx", coef="moq"), name="moq"
+    model,
+    y,
+    by="group",
+    coef="quantity",
+    sense=">=",
+    rhs=polarobi.var("y_idx", coef="moq"),
+    name="moq",
 )
 ```
 
@@ -174,8 +180,15 @@ index, both bounds multiply that variable; supply a valid upper bound for each g
 ```python
 # groups contains group, minimum, maximum and the binary variable index idx.
 limits = grb(x).add_bounds(
-    model, groups, by="group", coef="quantity", lb="minimum", ub="maximum",
-    active="idx", idx="c_idx", name="production",
+    model,
+    groups,
+    by="group",
+    coef="quantity",
+    lb="minimum",
+    ub="maximum",
+    active="idx",
+    idx="c_idx",
+    name="production",
 )
 ```
 
