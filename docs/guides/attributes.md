@@ -88,7 +88,9 @@ model.remove(variables[0])
 model.update()
 
 # Drop the removed row and read the new positions from the surviving handles in row order.
-x = x.slice(1).with_columns(pl.Series("idx", [v.index for v in variables[1:]], dtype=x.schema["idx"]))
+x = x.slice(1).with_columns(
+    pl.Series("idx", [v.index for v in variables[1:]], dtype=x.schema["idx"])
+)
 ```
 
 Refresh any other frames that reference shifted variables and rebuild grouped sums from the updated
