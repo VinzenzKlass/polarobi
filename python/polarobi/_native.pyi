@@ -2,6 +2,8 @@ from typing import Any
 
 import polars as pl
 
+class ModelIntegrityError(RuntimeError): ...
+
 def load(path: str) -> tuple[int, int, int]: ...
 def add_vars(
     cmodel: Any,

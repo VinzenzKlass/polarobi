@@ -6,7 +6,7 @@ lists, whose offsets do not start at zero, lists in several chunks, and malforme
 import gurobipy as gp
 import polars as pl
 import pytest
-from polarobi import _handles, _native
+from polarobi import ModelIntegrityError, _handles, _native
 
 _SENSE = ord("=")
 
@@ -80,6 +80,36 @@ def test_malformed_lists(model: gp.Model) -> None:
 
 # Enough elements that the native calls create handles while Gurobi adds them.
 _OVERLAPPED = 1 << 15
+
+
+@pytest.mark.parametrize("n", [5, _OVERLAPPED])
+@pytest.mark.parametrize("position", ["first", "middle", "last"])
+def test_handle_creation_failure(model: gp.Model, n: int, position: str) -> None:
+    pool = model._internal_vars
+    fail_at = len(pool) + {"first": 0, "middle": n // 2, "last": n - 1}[position]
+
+    class Handle:
+        def __init__(self, cmodel: object, index: int) -> None:
+            if index == fail_at:
+                raise MemoryError("handle allocation")
+
+    if n == _OVERLAPPED:
+        with pytest.raises(ModelIntegrityError, match="discard the model") as error:
+            _native.add_vars(model._cmodel, n, pool=pool, cls=Handle)
+        assert isinstance(error.value.__cause__, MemoryError)
+    else:
+        with pytest.raises(MemoryError, match="handle allocation"):
+            _native.add_vars(model._cmodel, n, pool=pool, cls=Handle)
+        model.update()
+        assert model.NumVars == 3
+    assert len(pool) == 3
+
+
+@pytest.mark.parametrize("kind", ["var", "constr"])
+def test_live_count_failure(kind: _handles.Kind) -> None:
+    with pytest.raises(ModelIntegrityError, match="discard the model") as error:
+        _handles.added(object(), kind, 1)
+    assert isinstance(error.value.__cause__, AttributeError)
 
 
 @pytest.mark.parametrize("n", [5, _OVERLAPPED])

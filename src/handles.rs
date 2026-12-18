@@ -11,6 +11,12 @@ use std::thread;
 use pyo3::prelude::*;
 use pyo3::types::PyList;
 
+pyo3::create_exception!(
+    polarobi,
+    ModelIntegrityError,
+    pyo3::exceptions::PyRuntimeError
+);
+
 /// Below this many elements a thread costs more than the overlap it buys.
 const OVERLAP_MIN: usize = 1 << 14;
 
@@ -39,10 +45,9 @@ fn create<'py>(
 }
 
 fn append<'py>(pool: &Bound<'py, PyList>, handles: Vec<Bound<'py, PyAny>>) -> PyResult<()> {
-    for handle in handles {
-        pool.append(handle)?;
-    }
-    Ok(())
+    let start = pool.len();
+    let batch = PyList::new(pool.py(), handles)?;
+    pool.set_slice(start, start, &batch)
 }
 
 /// A Gurobi call that may run on another thread, built only through the `unsafe` [`Self::new`].
@@ -87,11 +92,8 @@ pub fn with_handles<F: FnOnce() -> c_int>(
     };
     let start = pool.len();
     let (rc, created) = if count < OVERLAP_MIN {
-        let rc = call.run();
-        if rc != 0 {
-            return Ok(rc);
-        }
-        (rc, create(cls, cmodel, start, count))
+        let handles = create(cls, cmodel, start, count)?;
+        (call.run(), Ok(handles))
     } else {
         thread::scope(|s| {
             let worker = s.spawn(move || call.run());
@@ -101,7 +103,15 @@ pub fn with_handles<F: FnOnce() -> c_int>(
         })
     };
     if rc == 0 {
-        append(pool, created?)?;
+        created
+            .and_then(|handles| append(pool, handles))
+            .map_err(|cause| {
+                let error = ModelIntegrityError::new_err(
+                    "Gurobi modified the model but handle registration failed; discard the model",
+                );
+                error.set_cause(pool.py(), Some(cause));
+                error
+            })?;
         // Nothing else may add to gurobipy's list while its new elements are being added.
         debug_assert_eq!(
             pool.len(),

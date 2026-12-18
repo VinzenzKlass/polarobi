@@ -10,6 +10,10 @@ use pyo3::prelude::*;
 
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add(
+        "ModelIntegrityError",
+        m.py().get_type::<handles::ModelIntegrityError>(),
+    )?;
     m.add_class::<model::ArrowArray>()?;
     m.add_function(wrap_pyfunction!(gurobi::load, m)?)?;
     m.add_function(wrap_pyfunction!(model::add_vars, m)?)?;

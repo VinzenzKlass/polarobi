@@ -121,3 +121,9 @@ Model settings and objectives that are easier to write as gurobipy expressions s
 model.ModelSense = gp.GRB.MAXIMIZE
 model.Params.MIPGap = 0.01
 ```
+
+## Recovering from registration failures
+
+If an addition raises `polarobi.ModelIntegrityError`, discard the model and rebuild it. Gurobi has
+already added elements, but gurobipy's handles or live counts may be incomplete. Retrying on the
+same model can duplicate elements. The original exception is available as `__cause__`.

@@ -16,10 +16,15 @@ def target(model: Any, kind: Kind) -> dict[str, Any]:
 
 def added(model: Any, kind: Kind, count: int) -> None:
     """Count `count` new elements, whose handles are registered, as live in gurobipy."""
-    if kind == "var":
-        model._livevars += count
-    else:
-        model._liveconstrs += count
+    try:
+        if kind == "var":
+            model._livevars += count
+        else:
+            model._liveconstrs += count
+    except Exception as exc:
+        raise _native.ModelIntegrityError(
+            "Gurobi modified the model but updating live counts failed; discard the model"
+        ) from exc
 
 
 def register(model: Any, kind: Kind, start: int, count: int) -> None:
