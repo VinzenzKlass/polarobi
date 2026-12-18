@@ -226,6 +226,10 @@ def add_grouped_constrs(
     idx: str = "idx",
     cache: _native.GroupedTerms | None = None,
 ) -> pl.DataFrame:
+    if cache is not None and rows is not None and _ROW + "group" in rows.columns:
+        raise ValueError(
+            "rows must not contain the reserved cache index column '__polarobi_rowgroup'"
+        )
     _sync(model)
     vars_, coefs = _ROW + "vars", _ROW + "coefs"
     given = rows is not None
@@ -244,6 +248,12 @@ def add_grouped_constrs(
         _sense(rows, sense).alias(_ROW + "sense"),
         *([] if names is None else [names.alias(_ROW + "name")]),
     )
+    if cache is not None:
+        # Row selectors see only the user's columns; attach the cache index afterwards.
+        if given:
+            grouped = grouped.with_row_index(_ROW + "group")
+        else:
+            rows = rows.with_row_index(_ROW + "group")
     if given:
         # Every row gets the lists of its key, so repeated keys get them again. A null key is a
         # key like any other.

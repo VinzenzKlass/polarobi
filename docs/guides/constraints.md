@@ -140,6 +140,8 @@ Insertion borrows the cached buffers for the original key order, or gathers only
 when rows are reordered, repeated or missing, then passes them directly to Gurobi's C API. It does
 not regroup or merge the terms again. Each call adds a new family with the same row alignment,
 naming, repeated-key and `drop_empty` behavior as `add_constrs`.
+Explicit rows must not contain the reserved cache-index column `__polarobi_rowgroup`; such
+inputs are rejected before any model update or insertion.
 Omit `rows` to use keys in order of first appearance. `by=()` sums all terms into one constraint, takes
 no explicit rows frame and uses a plain name; empty terms produce no constraints.
 
