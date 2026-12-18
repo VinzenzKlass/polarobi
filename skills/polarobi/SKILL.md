@@ -136,6 +136,18 @@ scalar, column name, `pl.Expr` or `pl.Series` evaluated against that frame; `var
 to a single frame. Sources need the `by` columns, extra columns are ignored, and key dtypes unify (`i32` with
 `i64`). Don't hand-build `pl.concat(..., how="vertical_relaxed")` terms frames for this.
 
+### Reuse grouped terms
+
+When several constraint families use the same sum, group once with `grb(x).sum` or use
+`polarobi.sum([(x, "quantity"), stock], by="factory")` for multiple sources. Both return a
+`GroupedExpr`. Only `add_constrs` modifies the model. Rebuild the sum if variable indices change.
+
+```python
+load = grb(x).sum(by="factory", coef="quantity")
+load.add_constrs(model, capacity, sense="<=", rhs="capacity", name="cap")
+load.add_constrs(model, targets, sense=">=", rhs="minimum", name="minimum")
+```
+
 ## Results and attributes
 
 ```python
