@@ -3,6 +3,7 @@
 //! the rest of gurobipy's bookkeeping.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::ffi::{CString, c_char, c_int};
 use std::ptr;
 use std::sync::Arc;
@@ -238,24 +239,25 @@ pub fn merge_repeats(cbeg: &[usize], cind: &[c_int], cval: &[f64], width: usize)
     // Rows whose indices strictly increase hold no repeats, and that is the order terms grouped
     // from a frame of variables are in. One pass over the rows, which stops at the first index
     // out of order, then saves the tables.
-    if rows().all(|(start, end)| cind[start..end].windows(2).all(|pair| pair[0] < pair[1])) {
-        return None;
-    }
-    // A few short rows against a wide model, the shape of an incremental build, are scanned in
-    // place: a table as wide as the model would cost more to allocate than the rows to merge.
-    let longest = rows().map(|(start, end)| end - start).max().unwrap_or(0);
-    if longest <= SCAN_ROW_LEN && cind.len() < width / 16 {
-        return merge_repeats_by_scan(rows, cind, cval);
+    let unordered = rows()
+        .position(|(start, end)| cind[start..end].windows(2).any(|pair| pair[0] >= pair[1]))?;
+    // Only the suffix needs duplicate checks. For sparse batches, bound scratch space by row size.
+    if cind.len() - cbeg[unordered] < width / 16 {
+        return merge_sparse(rows().enumerate().skip(unordered), cbeg, cind, cval);
     }
     // `seen[v]` is the last row that used column `v`, offset by one so zero means none. The
     // table is as wide as the model, so it is kept to four bytes per column.
     let mut seen = vec![0u32; width];
-    let first = rows().enumerate().position(|(row, (start, end))| {
-        let row = row as u32 + 1;
-        cind[start..end]
-            .iter()
-            .any(|&v| std::mem::replace(&mut seen[v as usize], row) == row)
-    })?;
+    let first = unordered
+        + rows()
+            .enumerate()
+            .skip(unordered)
+            .position(|(row, (start, end))| {
+                let row = row as u32 + 1;
+                cind[start..end]
+                    .iter()
+                    .any(|&v| std::mem::replace(&mut seen[v as usize], row) == row)
+            })?;
     // The rows before `first` have nothing to merge and are copied as they are. The table is
     // still valid for the rows after `first`, which the merge has not seen yet; only the entries
     // written for `first` itself are stale, since detection stopped partway through it.
@@ -295,33 +297,58 @@ pub fn merge_repeats(cbeg: &[usize], cind: &[c_int], cval: &[f64], width: usize)
 /// Rows up to this long are checked for repeats by a linear scan of the row itself.
 const SCAN_ROW_LEN: usize = 64;
 
-/// `merge_repeats` for short rows: each term is compared with the ones before it in its row.
-fn merge_repeats_by_scan<I>(rows: impl Fn() -> I, cind: &[c_int], cval: &[f64]) -> Option<Csr>
-where
-    I: Iterator<Item = (usize, usize)>,
-{
-    let repeats = rows().any(|(start, end)| {
-        let row = &cind[start..end];
-        (1..row.len()).any(|i| row[..i].contains(&row[i]))
-    });
-    if !repeats {
-        return None;
-    }
-    let (mut beg, mut ind, mut val) = (Vec::new(), Vec::new(), Vec::new());
-    for (start, end) in rows() {
-        beg.push(ind.len());
-        let first = ind.len();
-        for (&v, &coef) in cind[start..end].iter().zip(&cval[start..end]) {
-            match ind[first..].iter().position(|&w| w == v) {
-                Some(at) => val[first + at] += coef,
-                None => {
-                    ind.push(v);
-                    val.push(coef);
-                }
+/// Until the first repeat, output positions coincide with input positions.
+fn merge_sparse(
+    rows: impl Iterator<Item = (usize, (usize, usize))>,
+    cbeg: &[usize],
+    cind: &[c_int],
+    cval: &[f64],
+) -> Option<Csr> {
+    let mut output: Option<Csr> = None;
+    let mut slots = HashMap::new();
+    for (row, (start, end)) in rows {
+        let long = end - start > SCAN_ROW_LEN;
+        if long {
+            slots.clear();
+            slots.reserve(end - start);
+        }
+        let first = match &mut output {
+            Some((beg, ind, _)) => {
+                beg.push(ind.len());
+                ind.len()
+            }
+            None => start,
+        };
+        for (i, &v) in cind.iter().enumerate().take(end).skip(start) {
+            let written = output
+                .as_ref()
+                .map_or(&cind[..i], |(_, ind, _)| ind.as_slice());
+            let at = if long {
+                *slots.entry(v).or_insert(written.len())
+            } else {
+                written[first..]
+                    .iter()
+                    .position(|&w| w == v)
+                    .map_or(written.len(), |p| first + p)
+            };
+            if at < written.len() {
+                let (_, _, val) = output.get_or_insert_with(|| {
+                    let mut beg = Vec::with_capacity(cbeg.len());
+                    let mut ind = Vec::with_capacity(cind.len());
+                    let mut val = Vec::with_capacity(cval.len());
+                    beg.extend_from_slice(&cbeg[..=row]);
+                    ind.extend_from_slice(&cind[..i]);
+                    val.extend_from_slice(&cval[..i]);
+                    (beg, ind, val)
+                });
+                val[at] += cval[i];
+            } else if let Some((_, ind, val)) = &mut output {
+                ind.push(v);
+                val.push(cval[i]);
             }
         }
     }
-    Some((beg, ind, val))
+    output
 }
 
 /// An Arrow array handed to Python through the Arrow PyCapsule interface, which polars imports
@@ -538,11 +565,18 @@ mod tests {
             merged,
             Some((vec![0, 0, 2], vec![big, 0, 7], vec![4.0, 2.0, 9.0]))
         );
-        // A row longer than the scan limit falls back to the table even in a wide model.
+        // Long rows reuse a sparse table, with independent slots for each row.
         let long: Vec<c_int> = (0..=SCAN_ROW_LEN as c_int).chain([0]).collect();
         let merged = merge_repeats(&[0], &long, &vec![1.0; long.len()], width).unwrap();
         assert_eq!(merged.1.len(), SCAN_ROW_LEN + 1);
         assert_eq!(merged.2[0], 2.0);
+        let indices = [vec![0, big], long.clone(), long, vec![big, big]].concat();
+        let offsets = [0, 2, 68, 68, 134];
+        let values = vec![1.0; indices.len()];
+        assert_eq!(
+            merge_repeats(&offsets, &indices, &values, width),
+            Some(reference(&offsets, &indices, &values))
+        );
     }
 
     #[test]
