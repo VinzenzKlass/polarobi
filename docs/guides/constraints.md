@@ -109,6 +109,7 @@ expression or Series, evaluated against the rows frame before empty rows are dro
 the referenced column must be among the grouping keys.
 
 Internally the RHS variable moves left with a negated coefficient and the numeric RHS becomes zero.
+The RHS columns pass through Arrow to Rust, which inserts the row-specific terms in the bulk Gurobi call.
 Repeated row keys still produce separate constraints, each with its own RHS variable and coefficient.
 `drop_empty` still checks the original LHS terms: an unmatched row is dropped by default, or becomes
 `0 <sense> coef * y` with `drop_empty=False`.
@@ -117,7 +118,12 @@ For more general expressions on either side, an explicit negated term source sti
 
 ```python
 add_constrs(
-    model, [(x, "quantity"), (y, -pl.col("moq"), "y_idx")], by="group", sense=">=", rhs=0.0, name="moq"
+    model,
+    [(x, "quantity"), (y, -pl.col("moq"), "y_idx")],
+    by="group",
+    sense=">=",
+    rhs=0.0,
+    name="moq",
 )
 ```
 

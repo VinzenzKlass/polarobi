@@ -106,9 +106,10 @@ pub fn add_vars(
 /// Add one constraint per row of the List columns `vars` and `coefs`, which hold its terms. Their
 /// Arrow offsets are the row starts of the CSR that `GRBXaddconstrs` takes, and their items the
 /// variable indices and coefficients, so nothing is reshaped. `n_vars` is the model's variable
-/// count, against which every index is checked.
+/// count, against which every index is checked. Optional RHS columns append a negated term per
+/// row in Rust before merging repeats, leaving the no-RHS path borrowed from Arrow.
 #[pyfunction]
-#[pyo3(signature = (cmodel, vars, coefs, sense, rhs, n_vars, names=None, pool=None, cls=None))]
+#[pyo3(signature = (cmodel, vars, coefs, sense, rhs, n_vars, names=None, pool=None, cls=None, *, rhs_var=None, rhs_coef=None))]
 #[allow(clippy::too_many_arguments)]
 pub fn add_constrs(
     cmodel: &Bound<'_, PyAny>,
@@ -120,6 +121,8 @@ pub fn add_constrs(
     names: Option<PyChunkedArray>,
     pool: Option<&Bound<'_, PyList>>,
     cls: Option<&Bound<'_, PyAny>>,
+    rhs_var: Option<PyChunkedArray>,
+    rhs_coef: Option<PyChunkedArray>,
 ) -> PyResult<()> {
     let (api, model) = (api()?, model_ptr(cmodel)?);
     let vars = columns::Lists::new("vars", &vars)?;
@@ -134,7 +137,24 @@ pub fn add_constrs(
     let cind = vars.indices()?;
     let cval = coefs.f64s()?;
     let cbeg = vars.cbeg();
-    let width = match validate(cbeg, &cind, n_vars) {
+    let rhs_terms = match (&rhs_var, &rhs_coef) {
+        (Some(ind), Some(coef)) => Some((
+            columns::indices("rhs_var", ind, Some(n))?,
+            columns::f64s("rhs_coef", coef, Some(n))?,
+        )),
+        (None, None) => None,
+        _ => {
+            return Err(PyValueError::new_err(
+                "rhs_var and rhs_coef must be provided together",
+            ));
+        }
+    };
+    let checked = validate(cbeg, &cind, n_vars).and_then(|width| {
+        rhs_terms.as_ref().map_or(Ok(width), |(ind, _)| {
+            validate(&[], ind, n_vars).map(|rhs_width| width.max(rhs_width))
+        })
+    });
+    let width = match checked {
         Ok(width) => width,
         Err(Invalid::Offsets) => {
             return Err(PyValueError::new_err(
@@ -149,6 +169,11 @@ pub fn add_constrs(
             ));
         }
     };
+    if rhs_terms.is_some() {
+        cind.len()
+            .checked_add(n)
+            .ok_or_else(|| PyValueError::new_err("too many terms after adding RHS variables"))?;
+    }
     let sense = columns::chars("sense", &sense, Some(n))?;
     let rhs = columns::f64s("rhs", &rhs, Some(n))?;
     let names = names
@@ -156,16 +181,26 @@ pub fn add_constrs(
         .map(|c| columns::cstrings("names", c, Some(n)))
         .transpose()?;
     let names = name_ptrs(&names);
-    // Merging repeats is pure Rust, so it runs with the Gurobi call, alongside handle creation.
+    // RHS insertion and repeat merging run in Rust with the Gurobi call, alongside handle creation.
     let call = || {
-        let (cbeg, cind, cval) = match merge_repeats(cbeg, &cind, &cval, width) {
+        let appended = rhs_terms.as_ref().map(|(ind, coef)| {
+            crate::rhs::append(cbeg, &cind, &cval, ind, coef)
+                .expect("CSR offsets and RHS lengths validated before the call")
+        });
+        let (cbeg, cind, cval) = appended
+            .as_ref()
+            .map_or((cbeg, &*cind, &*cval), |(beg, ind, val)| {
+                (beg.as_slice(), ind.as_slice(), val.as_slice())
+            });
+        let (cbeg, cind, cval) = match merge_repeats(cbeg, cind, cval, width) {
             Some((beg, ind, val)) => (Cow::Owned(beg), Cow::Owned(ind), Cow::Owned(val)),
             None => (
                 Cow::Borrowed(cbeg),
-                Cow::Borrowed(&*cind),
-                Cow::Borrowed(&*cval),
+                Cow::Borrowed(cind),
+                Cow::Borrowed(cval),
             ),
         };
+        // SAFETY: validated CSR and row columns stay alive through this synchronous C call.
         unsafe {
             (api.xaddconstrs)(
                 model,
@@ -215,7 +250,7 @@ pub fn validate(cbeg: &[usize], cind: &[c_int], n_vars: usize) -> Result<usize, 
     if low < 0 {
         return Err(Invalid::Index(low));
     }
-    let width = usize::try_from(high + 1).unwrap_or_default();
+    let width = usize::try_from(high).map_or(0, |index| index + 1);
     if width > n_vars {
         return Err(Invalid::Index(high));
     }
@@ -436,6 +471,10 @@ mod tests {
         assert_eq!(validate(&[0], &[2, -1, 9], 3), Err(Invalid::Index(-1)));
         assert_eq!(validate(&[0], &[0], 0), Err(Invalid::Index(0)));
         assert_eq!(
+            validate(&[], &[c_int::MAX], 3),
+            Err(Invalid::Index(c_int::MAX))
+        );
+        assert_eq!(
             validate(&[0], &[c_int::MIN], 3),
             Err(Invalid::Index(c_int::MIN))
         );
@@ -522,6 +561,17 @@ mod tests {
     fn merge_keeps_empty_rows() {
         let merged = merge_repeats(&[0, 0, 2, 2], &[3, 3, 1], &[1.0, 2.0, 5.0], 4);
         assert_eq!(merged, Some((vec![0, 0, 1, 1], vec![3, 1], vec![3.0, 5.0])));
+    }
+
+    #[test]
+    fn rhs_repeats_merge_after_lhs_insertion() {
+        let (beg, ind, val) =
+            crate::rhs::append(&[0, 2], &[0, 1, 2], &[2.0, 3.0, 4.0], &[1, 2], &[3.0, 1.0])
+                .unwrap();
+        assert_eq!(
+            merge_repeats(&beg, &ind, &val, 3),
+            Some((vec![0, 2], vec![0, 1, 2], vec![2.0, 0.0, 3.0]))
+        );
     }
 
     #[test]

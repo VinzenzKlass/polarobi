@@ -18,13 +18,22 @@ def model():
         yield m
 
 
-def _add(model: gp.Model, vars_: pl.Series, coefs: pl.Series) -> list[list[tuple[int, float]]]:
+def _add(
+    model: gp.Model,
+    vars_: pl.Series,
+    coefs: pl.Series,
+    *,
+    rhs_var: pl.Series | None = None,
+    rhs_coef: pl.Series | None = None,
+) -> list[list[tuple[int, float]]]:
     """Add one constraint per list and return each row as (variable index, coefficient) pairs."""
     n, start = vars_.len(), len(model._constrs)
     sense = pl.repeat(_SENSE, n, dtype=pl.UInt8, eager=True)
     rhs = pl.repeat(0.0, n, dtype=pl.Float64, eager=True)
     n_vars = len(model._internal_vars)  # like `_api`: pending variables count too
-    _native.add_constrs(model._cmodel, vars_, coefs, sense, rhs, n_vars)
+    _native.add_constrs(
+        model._cmodel, vars_, coefs, sense, rhs, n_vars, rhs_var=rhs_var, rhs_coef=rhs_coef
+    )
     _handles.register(model, "constr", start, n)
     model.update()
     rows = [model.getRow(c) for c in model.getConstrs()[start:]]
@@ -60,6 +69,56 @@ def test_index_range(model: gp.Model) -> None:
         with pytest.raises(gp.GurobiError, match=f"index {bad} out of range") as info:
             _add(model, pl.Series([[0, bad]], dtype=pl.List(pl.Int32)), pl.Series([[1.0, 1.0]]))
         assert info.value.errno == 10006
+    assert model.NumConstrs == 0
+
+
+def test_rhs_arrow_chunks_empty_rows_and_cancellation(model: gp.Model) -> None:
+    vars_ = pl.Series([[2], [0, 1], [], [2]], dtype=pl.List(pl.UInt32)).slice(1)
+    coefs = pl.Series([[9.0], [1.0, 2.0], [], [4.0]]).slice(1)
+    rhs_var = pl.concat(
+        (pl.Series([1], dtype=pl.UInt32), pl.Series([2, 2], dtype=pl.UInt32)), rechunk=False
+    )
+    rhs_coef = pl.concat((pl.Series([3.0]), pl.Series([4.0, 4.0])), rechunk=False)
+    assert rhs_var.n_chunks() == rhs_coef.n_chunks() == 2
+    assert _add(model, vars_, coefs, rhs_var=rhs_var, rhs_coef=rhs_coef) == [
+        [(0, 1.0), (1, -1.0)],
+        [(2, -4.0)],
+        [],
+    ]
+
+
+def test_rhs_native_validation(model: gp.Model) -> None:
+    vars_ = pl.Series([[0]], dtype=pl.List(pl.UInt32))
+    coefs = pl.Series([[1.0]])
+    with pytest.raises(ValueError, match="provided together"):
+        _add(model, vars_, coefs, rhs_var=pl.Series([1], dtype=pl.Int32))
+    with pytest.raises(ValueError, match="length 2, expected 1"):
+        _add(
+            model,
+            vars_,
+            coefs,
+            rhs_var=pl.Series([1, 2], dtype=pl.Int32),
+            rhs_coef=pl.Series([1.0]),
+        )
+    with pytest.raises(ValueError, match="nulls"):
+        _add(
+            model,
+            vars_,
+            coefs,
+            rhs_var=pl.Series([None], dtype=pl.Int32),
+            rhs_coef=pl.Series([1.0]),
+        )
+    with pytest.raises(TypeError, match="Int32 or UInt32"):
+        _add(model, vars_, coefs, rhs_var=pl.Series([1.9]), rhs_coef=pl.Series([1.0]))
+    for bad in (-1, 3, 2147483647):
+        with pytest.raises(gp.GurobiError, match="out of range"):
+            _add(
+                model,
+                vars_,
+                coefs,
+                rhs_var=pl.Series([bad], dtype=pl.Int32),
+                rhs_coef=pl.Series([1.0]),
+            )
     assert model.NumConstrs == 0
 
 

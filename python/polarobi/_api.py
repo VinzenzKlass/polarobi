@@ -201,7 +201,7 @@ def add_constrs(
             raise TypeError("RHS variable indices must have an integer dtype")
         rows = rows.with_columns(
             rhs_index.cast(pl.Int32).alias(_ROW + "rhsvar"),
-            (-_column(rows, rhs.coef, pl.Float64)).alias(_ROW + "rhscoef"),
+            _column(rows, rhs.coef, pl.Float64).alias(_ROW + "rhscoef"),
         )
         bound = _column(rows, 0.0, pl.Float64)
     else:
@@ -228,15 +228,6 @@ def add_constrs(
             rows = rows.with_columns(pl.col(vars_).fill_null([]), pl.col(coefs).fill_null([]))
     else:
         rows = rows.with_columns(grouped.get_column(vars_), grouped.get_column(coefs))
-    if isinstance(rhs, Var):
-        # Append per row, not per key: repeated keys may have different RHS variables.
-        # Empty-row filtering still depends only on the original LHS terms.
-        rows = rows.with_columns(
-            pl.concat_list(pl.col(vars_).cast(pl.List(pl.Int32)), pl.col(_ROW + "rhsvar")).alias(
-                vars_
-            ),
-            pl.concat_list(pl.col(coefs), pl.col(_ROW + "rhscoef")).alias(coefs),
-        )
     n, start = rows.height, len(model._constrs)
     _native.add_constrs(
         model._cmodel,
@@ -246,6 +237,8 @@ def add_constrs(
         rows.get_column(_ROW + "rhs"),
         len(model._internal_vars),
         names=None if names is None else rows.get_column(_ROW + "name"),
+        rhs_var=rows.get_column(_ROW + "rhsvar") if isinstance(rhs, Var) else None,
+        rhs_coef=rows.get_column(_ROW + "rhscoef") if isinstance(rhs, Var) else None,
         **_handles.target(model, "constr"),
     )
     _handles.added(model, "constr", n)

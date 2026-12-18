@@ -24,6 +24,9 @@ def add_constrs(
     names: pl.Series | None = None,
     pool: list[Any] | None = None,
     cls: type[Any] | None = None,
+    *,
+    rhs_var: pl.Series | None = None,
+    rhs_coef: pl.Series | None = None,
 ) -> None: ...
 
 class ArrowArray:
