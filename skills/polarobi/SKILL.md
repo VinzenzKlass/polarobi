@@ -151,6 +151,23 @@ grb(y).set(model, "BranchPriority", 10)  # ints go through the int API
 - `set` takes effect at the next update or optimize.
 - Results are frames: join them back to your data and aggregate with polars. Don't loop over handles.
 
+## Grouped bounds
+
+Use `grb(x).add_bounds` for one term source or `polarobi.add_bounds(model, sources, rows, ...)`
+for several. Supply `lb`, `ub` or both. Omit `active` for ordinary bounds. With a binary activation
+index, both bounds multiply that variable; supply a valid upper bound for each group.
+
+```python
+# groups contains group, minimum, maximum and the binary variable index idx.
+limits = grb(x).add_bounds(
+    model, groups, by="group", coef="quantity", lb="minimum", ub="maximum",
+    active="idx", idx="c_idx", name="production",
+)
+```
+
+The result lists lower constraints first, then upper constraints. `bound` identifies the side
+(`lb` or `ub`). Both `bound` and the output index column must be absent from the input rows.
+
 ## Mixing with gurobipy
 
 ```python
