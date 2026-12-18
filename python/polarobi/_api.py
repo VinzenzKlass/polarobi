@@ -253,10 +253,11 @@ def add_bounds(
     :param terms: DataFrame or sources (`frame`, `(frame, coef)` or `(frame, coef, var)`).
     :param rows: Bounds and optional activation indices, one row per bounded expression.
         Repeated keys create separate constraints with their own bounds and activation.
+        Columns starting with the reserved prefix `__polarobi_row` are rejected.
     :param by: Nonempty key columns matching terms to rows.
     :param lb: Lower bounds evaluated against original rows; None omits lower constraints.
     :param ub: Upper bounds evaluated against original rows; None omits upper constraints.
-    :param active: Optional variable-index column in rows, containing non-null integer values.
+    :param active: Optional variable-index column in rows, with integer dtype and no nulls.
     :param name: Constraint names evaluated against original rows; string prefixes get
         `_lb` and `_ub` suffixes.
     :param var: Variable-index column for a single terms frame.
@@ -276,6 +277,8 @@ def add_bounds(
         raise ValueError("'bound' is reserved for the bound side in add_bounds")
     if idx in rows.columns:
         raise ValueError(f"output index column {idx!r} already exists in rows")
+    if idx.startswith(_ROW) or any(column.startswith(_ROW) for column in rows.columns):
+        raise ValueError(f"column prefix {_ROW!r} is reserved in add_bounds")
     if not isinstance(terms, pl.DataFrame):
         terms, var, coef = _concat_sources(terms, by), _ROW + "var", _ROW + "coef"
     term_var, term_coef = _ROW + "var", _ROW + "coef"
@@ -287,11 +290,8 @@ def add_bounds(
         activation = rows.get_column(active)
         if activation.has_nulls():
             raise ValueError("activation indices must not contain nulls")
-        if (
-            activation.dtype.is_float()
-            and ((activation != activation.floor()) | ~activation.is_finite()).any()
-        ):
-            raise ValueError("activation indices must contain finite integer values")
+        if not activation.dtype.is_integer():
+            raise ValueError("activation indices must have integer dtype")
         activation = activation.cast(pl.Int32)
     frames: list[pl.DataFrame] = []
     for side, value, sense in (("lb", lb, ">="), ("ub", ub, "<=")):

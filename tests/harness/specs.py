@@ -14,6 +14,7 @@ type IntoColumn = pl.Series | pl.Expr | str | float | int
 type Sense = Literal["<", "<=", ">", ">=", "=", "=="]
 type VType = Literal["C", "B", "I", "S", "N"]
 type Kind = Literal["var", "constr"]
+type Source = pl.DataFrame | tuple[pl.DataFrame, IntoColumn] | tuple[pl.DataFrame, IntoColumn, str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,6 +57,21 @@ class AddConstrs:
     sense: Sense | pl.Series | pl.Expr
     rows: pl.DataFrame | None = None
     rhs: IntoColumn = 0.0
+    name: str | pl.Expr | None = None
+    var: str = "idx"
+    coef: IntoColumn = 1.0
+    drop_empty: bool = True
+    idx: str = "idx"
+
+
+@dataclass(frozen=True, slots=True)
+class AddBounds:
+    terms: pl.DataFrame | tuple[Source, ...]
+    rows: pl.DataFrame
+    by: tuple[str, ...]
+    lb: IntoColumn | None = None
+    ub: IntoColumn | None = None
+    active: str | None = None
     name: str | pl.Expr | None = None
     var: str = "idx"
     coef: IntoColumn = 1.0

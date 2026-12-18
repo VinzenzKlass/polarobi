@@ -1,4 +1,5 @@
 from collections.abc import Iterator
+from decimal import Decimal
 from typing import cast
 from unittest.mock import MagicMock
 
@@ -8,6 +9,9 @@ import polars as pl
 import pytest
 from polarobi import GurobiFrame as grb
 from polarobi import _native
+
+from tests.harness import reference
+from tests.harness.specs import AddBounds
 
 
 @pytest.fixture(scope="module")
@@ -261,14 +265,46 @@ def test_output_collisions_without_solver(fake_model: tuple[gp.Model, MagicMock]
     cast(MagicMock, model)._has_pending_deletions.assert_not_called()
 
 
-@pytest.mark.parametrize("activation", [3.5, float("nan"), float("inf"), None])
+@pytest.mark.parametrize(
+    "activation",
+    [3.0, 3.5, float("nan"), float("inf"), None, True, Decimal("3.0000000000000000001")],
+)
 def test_invalid_activation_without_solver(
-    fake_model: tuple[gp.Model, MagicMock], activation: float | None
+    fake_model: tuple[gp.Model, MagicMock], activation: float | bool | Decimal | None
 ) -> None:
     model, native = fake_model
     terms = pl.DataFrame({"k": [1], "idx": [0]})
     rows = pl.DataFrame({"k": [1], "y_idx": [activation]})
     with pytest.raises(ValueError, match="activation indices"):
         grb(terms).add_bounds(model, rows, by="k", ub=5.0, active="y_idx")
+    with pytest.raises(ValueError, match="activation indices"):
+        reference.add_bounds(model, AddBounds(terms, rows, ("k",), ub=5.0, active="y_idx"))
+    native.assert_not_called()
+    cast(MagicMock, model)._has_pending_deletions.assert_not_called()
+    cast(MagicMock, model).update.assert_not_called()
+
+
+@pytest.mark.parametrize("column", ["__polarobi_row_id", "__polarobi_rowrhs"])
+def test_reserved_rows_columns_without_solver(
+    fake_model: tuple[gp.Model, MagicMock], column: str
+) -> None:
+    model, native = fake_model
+    terms = pl.DataFrame({"k": [1], "idx": [0]})
+    rows = pl.DataFrame({"k": [1], column: [17]})
+    with pytest.raises(ValueError, match="reserved"):
+        grb(terms).add_bounds(model, rows, by="k", ub=5.0)
+    with pytest.raises(ValueError, match="reserved"):
+        reference.add_bounds(model, AddBounds(terms, rows, ("k",), ub=5.0))
+    native.assert_not_called()
+    cast(MagicMock, model)._has_pending_deletions.assert_not_called()
+    cast(MagicMock, model).update.assert_not_called()
+
+
+def test_reserved_output_index_without_solver(fake_model: tuple[gp.Model, MagicMock]) -> None:
+    model, native = fake_model
+    terms = pl.DataFrame({"k": [1], "idx": [0]})
+    rows = pl.DataFrame({"k": [1]})
+    with pytest.raises(ValueError, match="reserved"):
+        grb(terms).add_bounds(model, rows, by="k", ub=5.0, idx="__polarobi_rowc_idx")
     native.assert_not_called()
     cast(MagicMock, model)._has_pending_deletions.assert_not_called()

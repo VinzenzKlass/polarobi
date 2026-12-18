@@ -17,6 +17,7 @@ import gurobipy as gp
 import polars as pl
 
 from tests.harness.specs import (
+    AddBounds,
     AddConstr,
     AddConstrs,
     AddVar,
@@ -139,6 +140,85 @@ def add_constrs(model: gp.Model, spec: AddConstrs) -> pl.DataFrame:
     if not by:  # no key columns to return
         return pl.DataFrame([_index(spec.idx, created)])
     return rows.with_columns(_index(spec.idx, created))
+
+
+def add_bounds(model: gp.Model, spec: AddBounds) -> pl.DataFrame:
+    rows = spec.rows
+    if not spec.by or (spec.lb is None and spec.ub is None):
+        raise ValueError("bounds need keys and at least one bound")
+    if "bound" in rows.columns or spec.idx == "bound" or spec.idx in rows.columns:
+        raise ValueError("bounds output columns must not overwrite rows")
+    if spec.idx.startswith("__polarobi_row") or any(
+        column.startswith("__polarobi_row") for column in rows.columns
+    ):
+        raise ValueError("reserved bounds column prefix")
+    activation: list[int] | None = None
+    if spec.active is not None:
+        indices = rows.get_column(spec.active)
+        if indices.has_nulls() or not indices.dtype.is_integer():
+            raise ValueError("activation indices need integer dtype and no nulls")
+        activation = indices.to_list()
+    # Evaluate caller inputs before updates or any added constraint.
+    sides: list[tuple[str, str, list[float], list[str]]] = []
+    for side, value, sense in (("lb", spec.lb, ">"), ("ub", spec.ub, "<")):
+        if value is None:
+            continue
+        values = _values(rows, value)
+        if values is None or len(values) != rows.height or any(v is None or v != v for v in values):
+            raise ValueError("invalid bounds")
+        names = _names(rows, spec.name)
+        if isinstance(spec.name, str):
+            names = [
+                f"{spec.name}_{side}[{','.join(str(v) for v in key)}]"
+                for key in rows.select(spec.by).iter_rows()
+            ]
+        sides.append((side, sense, [float(v) for v in values], names))
+    sources = (
+        ((spec.terms, spec.coef, spec.var),) if isinstance(spec.terms, pl.DataFrame) else spec.terms
+    )
+    summed: dict[Key, dict[int, float]] = {}
+    for source in sources:
+        if isinstance(source, pl.DataFrame):
+            frame, coef, var = source, 1.0, "idx"
+        elif len(source) == 2:
+            frame, coef = source
+            var = "idx"
+        else:
+            frame, coef, var = source
+        coefficients = _floats(frame, coef)
+        assert coefficients is not None
+        for key, column, coefficient in zip(
+            frame.select(spec.by).iter_rows(), frame.get_column(var), coefficients, strict=True
+        ):
+            terms = summed.setdefault(key, {})
+            terms[column] = terms.get(column, 0.0) + coefficient
+    model.update()
+    variables = model.getVars()
+    output: list[pl.DataFrame] = []
+    constraints: list[gp.Constr] = []
+    for side, sense, bounds, names in sides:
+        keep: list[bool] = []
+        for i, key in enumerate(rows.select(spec.by).iter_rows()):
+            bound = bounds[i]
+            present = (not spec.drop_empty or key in summed) and (
+                bound > -gp.GRB.INFINITY if side == "lb" else bound < gp.GRB.INFINITY
+            )
+            keep.append(present)
+            if not present:
+                continue
+            terms = dict(summed.get(key, {}))
+            rhs = bound
+            if activation is not None:
+                column = activation[i]
+                terms[column] = terms.get(column, 0.0) - bound
+                rhs = 0.0
+            expr = gp.LinExpr([(c, variables[v]) for v, c in terms.items()])
+            constraints.append(model.addLConstr(expr, sense, rhs, name=names[i]))
+        output.append(
+            rows.filter(pl.Series(keep, dtype=pl.Boolean)).with_columns(pl.lit(side).alias("bound"))
+        )
+    model.update()
+    return pl.concat(output).with_columns(_index(spec.idx, constraints))
 
 
 def set_attr(model: gp.Model, spec: SetAttr) -> None:

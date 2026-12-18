@@ -181,8 +181,9 @@ polarobi.add_bounds(
 This is a linear bound formulation, not an indicator constraint. With finite bounds and a binary
 activation, `y=0` forces the expression to zero; `y=1` applies the given bounds. Choose bounds that
 are valid for your model. A continuous activation variable is allowed and scales the bounds linearly.
-The activation **indices** must be non-null integer values; fractional indices are rejected before
-conversion. Bounds and name expressions see only the original rows, never internal activation columns.
+The activation **indices** must have an integer dtype and no nulls. Float, Decimal and Boolean
+columns are rejected before conversion, even when their values look integral. Bounds and name
+expressions see only the original rows, never internal activation columns.
 
 Omit `lb` or `ub` to create only the other side. Lower bounds at negative infinity and upper bounds
 at positive infinity are omitted. Null and NaN bounds are rejected before any constraint is added.
@@ -204,6 +205,8 @@ grb(x).add_bounds(
 
 This retains the activation `idx` and adds constraint indices in `c_idx`. Using `active="idx"` with
 the default output `idx` raises `ValueError` before the model is changed.
+Columns starting with the internal prefix `__polarobi_row` are also rejected in rows and as output
+indices before model mutation, rather than overwriting or dropping caller data.
 
 
 ## A Single Constraint
