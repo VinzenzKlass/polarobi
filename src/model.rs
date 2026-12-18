@@ -215,7 +215,7 @@ pub fn validate(cbeg: &[usize], cind: &[c_int], n_vars: usize) -> Result<usize, 
     if low < 0 {
         return Err(Invalid::Index(low));
     }
-    let width = usize::try_from(high + 1).unwrap_or_default();
+    let width = usize::try_from(i64::from(high) + 1).unwrap_or_default();
     if width > n_vars {
         return Err(Invalid::Index(high));
     }
@@ -459,6 +459,10 @@ mod tests {
 
     #[test]
     fn validate_rejects_indices() {
+        assert_eq!(
+            validate(&[0], &[c_int::MAX], c_int::MAX as usize),
+            Err(Invalid::Index(c_int::MAX))
+        );
         assert_eq!(validate(&[0], &[0, 3], 3), Err(Invalid::Index(3)));
         assert_eq!(validate(&[0], &[2, -1, 9], 3), Err(Invalid::Index(-1)));
         assert_eq!(validate(&[0], &[0], 0), Err(Invalid::Index(0)));
