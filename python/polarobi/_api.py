@@ -1,5 +1,5 @@
 from collections.abc import Sequence
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import gurobipy as gp
 import polars as pl
@@ -255,28 +255,41 @@ def set_objective(
     """
     if sense not in ("max", "min"):
         raise ValueError('sense must be "max" or "min"')
-    if not isinstance(terms, pl.DataFrame):
-        terms, var, coef = _concat_sources(terms, ()), _ROW + "var", _ROW + "coef"
     _sync(model)
+    nvars = len(model._internal_vars)
+    if not isinstance(terms, pl.DataFrame):
+        sources: list[Source] = []
+        for i, source in enumerate(terms):
+            frame, source_coef, source_var = _unpack_source(source, i)
+            # Relaxed concatenation can turn Boolean or temporal indices into valid integers.
+            indices = _objective_indices(frame.get_column(source_var), nvars)
+            sources.append((frame.with_columns(indices.alias(source_var)), source_coef, source_var))
+        terms, var, coef = _concat_sources(sources, ()), _ROW + "var", _ROW + "coef"
     objective = gp.LinExpr()
     if terms.height:
-        # Validate before casting: Polars truncates fractional floats when casting to integers.
-        indices = terms.get_column(var)
-        if (
-            indices.null_count()
-            or not (indices.dtype.is_integer() or indices.dtype.is_float())
-            or (indices < 0).any()
-            or (indices >= len(model._internal_vars)).any()
-            or (
-                indices.dtype.is_float()
-                and (not indices.is_finite().all() or (indices != indices.floor()).any())
-            )
-        ):
-            raise ValueError("objective variable indices must refer to variables in the model")
-        indices = _indices(indices)
+        indices = _objective_indices(terms.get_column(var), nvars)
         coefficients = _column(terms, coef, pl.Float64)
         objective.addTerms(coefficients.to_list(), handles(model, indices, kind="var"))
     model.setObjective(objective, gp.GRB.MAXIMIZE if sense == "max" else gp.GRB.MINIMIZE)
+
+
+def _objective_indices(index: pl.Series, nvars: int) -> pl.Series:
+    # Validate before casting: Polars truncates fractional floats when casting to integers.
+    # Scalar bounds avoid casting the model's variable count to a narrow index dtype.
+    if (
+        index.null_count()
+        or not (index.dtype.is_integer() or index.dtype.is_float())
+        or (
+            index.dtype.is_float()
+            and (not index.is_finite().all() or (index != index.floor()).any())
+        )
+        or (
+            not index.is_empty()
+            and (cast(int | float, index.min()) < 0 or cast(int | float, index.max()) >= nvars)
+        )
+    ):
+        raise ValueError("objective variable indices must refer to variables in the model")
+    return _indices(index)
 
 
 def _add_constr_over_all(
