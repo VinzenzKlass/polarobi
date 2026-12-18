@@ -232,8 +232,8 @@ are added.
 `add_bounds` adds lower and/or upper constraints on the same grouped expression. Bounds accept
 scalars, column names, expressions or Series, evaluated against the required rows frame.
 
-Polars groups and joins the input frames. Native Rust reads the Arrow lists and bound columns,
-expands both sides and activation terms in bulk, and adds the family through one Gurobi C API call.
+Polars groups the terms once, aligns both bounds and appends any activation terms.
+The existing native constraint routine inserts both sides in one Gurobi C API call.
 No Python object is created per expression term.
 
 ```python
