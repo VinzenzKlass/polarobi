@@ -10,6 +10,7 @@ type IntoColumn = pl.Series | pl.Expr | str | float | int
 type Coef = IntoColumn
 type Sense = Literal["<", "<=", ">", ">=", "=", "=="]
 type Source = pl.DataFrame | tuple[pl.DataFrame, Coef] | tuple[pl.DataFrame, Coef, str]
+type ObjectiveSense = Literal["max", "min"]
 type VType = Literal["C", "B", "I", "S", "N"]
 
 _SENSE = {
@@ -226,6 +227,101 @@ def add_constrs(
     _handles.added(model, "constr", n)
     hidden = [c for c in rows.columns if c.startswith(_ROW)]
     return rows.drop(hidden).with_columns(_index(start, n).alias(idx))
+
+
+def set_objective(
+    model: gp.Model,
+    terms: pl.DataFrame | Sequence[Source],
+    *,
+    sense: ObjectiveSense = "max",
+    var: str = "idx",
+    coef: IntoColumn = 1.0,
+) -> None:
+    """
+    Replace the model's objective with the linear sum of `terms`.
+
+    `terms` accepts one DataFrame or a sequence of term sources
+    (`frame`, `(frame, coef)` or `(frame, coef, var)`). Repeated variable indices are allowed and
+    their coefficients are summed. Variables not present in the terms get a zero coefficient.
+    Previous constant and quadratic objective terms are removed. An empty frame clears the
+    objective; zero-row sources are skipped, even if their index column has dtype Null.
+    Calls `model.update()` before term/coefficient validation to detect pending multi-objective
+    changes, even without pending deletions. This synchronizes pending model changes; a validation
+    failure leaves the objective unreplaced but does not undo that synchronization.
+    Multi-objective models, including pending objectives, are rejected without replacing any
+    objective. Use gurobipy's multi-objective API for those models.
+
+    Non-empty sources require non-null signed/unsigned integer indices or finite, integer-valued
+    floating-point indices. Every index must satisfy `0 <= index < number of model variables`,
+    including pending additions after syncing pending deletions. Boolean, string, temporal,
+    decimal and nested index dtypes are rejected. Each source's indices are checked before casting;
+    coefficients are evaluated against the original source without changing its column dtypes.
+    Polars validates and combines the terms into a dense Arrow objective column. Rust replaces
+    the objective through Gurobi's C API without Python variable handles or linear expressions.
+
+    :param model: The Gurobi model whose objective to replace.
+    :param terms: Objective terms as one DataFrame or multiple term sources.
+    :param sense: Objective sense: `"max"` or `"min"`.
+    :param var: Column name for variable indices when `terms` is a single DataFrame.
+    :param coef: Coefficient for each term when `terms` is a single DataFrame.
+    :raises ValueError: Multi-objective model, invalid sense, empty source sequence, invalid indices
+        or a coefficient Series whose length differs from the source's row count. Null/non-finite
+        coefficients and non-finite sums are also rejected before replacing the objective;
+        pending model changes may already have been synchronized by `model.update()`.
+    """
+    if sense not in ("max", "min"):
+        raise ValueError('sense must be "max" or "min"')
+    if model.IsMultiObj or model.NumObj > 1:
+        raise ValueError("set_objective does not support multi-objective models")
+    # Gurobi's objective-count attributes exclude pending changes until update.
+    model.update()
+    if model.IsMultiObj or model.NumObj > 1:
+        raise ValueError("set_objective does not support multi-objective models")
+    sources: Sequence[Source] = ((terms, coef, var),) if isinstance(terms, pl.DataFrame) else terms
+    if not sources:
+        raise ValueError("terms must contain at least one source")
+    nvars = len(model._internal_vars)
+    frames: list[pl.DataFrame] = []
+    for i, source in enumerate(sources):
+        frame, source_coef, source_var = _unpack_source(source, i)
+        if not frame.height:
+            continue
+        indices = frame.get_column(source_var).alias("idx")
+        if not (indices.dtype.is_integer() or indices.dtype.is_float()):
+            raise ValueError("objective variable indices must refer to variables in the model")
+        # Valid Gurobi indices fit Int32, so Float64 represents all valid integers exactly and
+        # avoids narrow-dtype bounds overflow, while rejecting fractional or oversized inputs.
+        numeric = indices.cast(pl.Float64)
+        valid = (
+            numeric.is_finite() & (numeric >= 0) & (numeric < nvars) & (numeric == numeric.floor())
+        )
+        if not valid.fill_null(False).all():
+            raise ValueError("objective variable indices must refer to variables in the model")
+        coefficients = (
+            frame.get_column(source_coef).cast(pl.Float64)
+            if isinstance(source_coef, str)
+            else _column(frame, source_coef, pl.Float64)
+        ).alias("coef")
+        if not coefficients.is_finite().fill_null(False).all():
+            raise ValueError("objective coefficients and their sums must be finite")
+        # Evaluate coefficients on the original frame, never on converted indices.
+        frames.append(pl.DataFrame({"idx": indices.cast(pl.Int32), "coef": coefficients}))
+    objective = pl.repeat(0.0, nvars, eager=True)
+    if frames:
+        grouped = (
+            pl.concat(frames)
+            .lazy()
+            .group_by("idx", maintain_order=True)
+            # A cumulative sum retains left-to-right arithmetic, unlike a parallel reduction.
+            .agg(coef=pl.col("coef").cum_sum().last())
+            .collect()
+        )
+        if not grouped.get_column("coef").is_finite().all():
+            raise ValueError("objective coefficients and their sums must be finite")
+        objective = objective.scatter(grouped.get_column("idx"), grouped.get_column("coef"))
+    _native.set_objective(
+        model._cmodel, objective, gp.GRB.MAXIMIZE if sense == "max" else gp.GRB.MINIMIZE
+    )
 
 
 def _add_constr_over_all(

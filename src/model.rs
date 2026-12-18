@@ -411,6 +411,33 @@ pub fn set_attr(
     api.check(py, model, rc)
 }
 
+/// Replace the entire objective from a dense Arrow column prepared by Polars.
+/// No Python variable handles or per-term Python objects are created.
+#[pyfunction]
+pub fn set_objective(
+    cmodel: &Bound<'_, PyAny>,
+    objective: PyChunkedArray,
+    sense: c_int,
+) -> PyResult<()> {
+    let objective = columns::f64s("objective coefficients", &objective, None)?;
+    let count = c_int_len("variables", objective.len())?;
+    let (api, model, py) = (api()?, model_ptr(cmodel)?, cmodel.py());
+    // SAFETY: `model` belongs to the live capsule, and the dense buffer and C string remain
+    // alive throughout the call. Its length covers all variables, including pending additions.
+    let rc = unsafe { (api.setdblattrarray)(model, c"Obj".as_ptr(), 0, count, objective.as_ptr()) };
+    api.check(py, model, rc)?;
+    // SAFETY: the live model pointer is unchanged and GRBdelq takes no other buffers. It removes
+    // the quadratic objective only, not quadratic constraints, and does not shift variable indices.
+    let rc = unsafe { (api.delq)(model) };
+    api.check(py, model, rc)?;
+    // SAFETY: the live model pointer and static NUL-terminated attribute name are valid.
+    let rc = unsafe { (api.setdblattr)(model, c"ObjCon".as_ptr(), 0.0) };
+    api.check(py, model, rc)?;
+    // SAFETY: as above; the caller supplies the objective sense and Gurobi validates its value.
+    let rc = unsafe { (api.setintattr)(model, c"ModelSense".as_ptr(), sense) };
+    api.check(py, model, rc)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -5,7 +5,18 @@ https://vinzenzklass.github.io/polarobi/
 """
 
 from polarobi import _library
-from polarobi._api import Coef, IntoColumn, Sense, Source, VType, add_constr, add_constrs, add_var
+from polarobi._api import (
+    Coef,
+    IntoColumn,
+    ObjectiveSense,
+    Sense,
+    Source,
+    VType,
+    add_constr,
+    add_constrs,
+    add_var,
+    set_objective,
+)
 
 _library.bind()
 
@@ -15,10 +26,12 @@ __all__ = [
     "Coef",
     "GurobiFrame",
     "IntoColumn",
+    "ObjectiveSense",
     "Sense",
     "Source",
     "VType",
     "add_constr",
     "add_constrs",
     "add_var",
+    "set_objective",
 ]

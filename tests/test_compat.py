@@ -294,3 +294,127 @@ def test_multi_source_add_constrs() -> None:
             new, [(d_new, "quantity"), (nd_new, "quantity")], by=keys, sense=">="
         )
         assert no_rows.schema["w"] == pl.Int64
+
+
+def test_set_objective_multi_source_replaces_and_repeats() -> None:
+    keys = ("v", "w")
+    x_dist = pl.DataFrame(
+        {"v": ["A", "B"], "w": [1, 2], "quantity": [3.0, 4.0]},
+        schema={"v": pl.String, "w": pl.Int32, "quantity": pl.Float64},
+    )
+    x_nd = pl.DataFrame(
+        {"v": ["A", "C"], "w": [1, 1], "quantity": [2, 5]},
+        schema={"v": pl.String, "w": pl.Int64, "quantity": pl.Int64},
+    )
+    penalty = pl.DataFrame(
+        {"v": ["B", "C"], "w": [2, 1], "moq": [1.5, 2.5]},
+        schema={"v": pl.String, "w": pl.Int64, "moq": pl.Float64},
+    )
+
+    with gp.Env(params={"OutputFlag": 0}) as env, gp.Model(env=env) as model:
+        d = x_dist.grb.add_vars(model, by=keys, name="d")
+        nd = x_nd.grb.add_vars(model, by=keys, name="nd")
+        p = penalty.grb.add_vars(model, by=keys, name="p", idx="p_idx")
+
+        model.setObjective(123.0, gp.GRB.MAXIMIZE)
+
+        repeat = pl.Series([0.5, 1.5])
+        polarobi.set_objective(
+            model,
+            [(d, "quantity"), (nd, "quantity"), (p, -pl.col("moq"), "p_idx"), (d, repeat)],
+            sense="min",
+        )
+        model.update()
+
+        obj = model.getObjective()
+        assert model.ModelSense == gp.GRB.MINIMIZE
+        assert obj.size() == 6
+
+        d_vars = d.grb.handles(model)
+        nd_vars = nd.grb.handles(model)
+        p_vars = p.grb.handles(model, idx="p_idx")
+        expected = {
+            d_vars[0].index: 3.5,
+            d_vars[1].index: 5.5,
+            nd_vars[0].index: 2.0,
+            nd_vars[1].index: 5.0,
+            p_vars[0].index: -1.5,
+            p_vars[1].index: -2.5,
+        }
+        assert model.ObjCon == 0.0
+        for i in range(obj.size()):
+            var = obj.getVar(i)
+            assert obj.getCoeff(i) == pytest.approx(expected[var.index])
+
+
+def test_set_objective_single_frame_replaces_quadratic_and_omitted_terms(model: gp.Model) -> None:
+    x = polarobi.GurobiFrame(pl.DataFrame({"k": ["a", "b"], "cost": [2.0, 3.0]})).add_vars(
+        model, by=("k",), obj=10.0, idx="x_idx"
+    )
+    variables = polarobi.GurobiFrame(x).handles(model, idx="x_idx")
+    model.setObjective(variables[0] * variables[0] + 7 * variables[1] + 123, gp.GRB.MINIMIZE)
+
+    assert polarobi.set_objective(model, terms=x.head(1), var="x_idx", coef="cost") is None
+    model.update()
+
+    assert model.ModelSense == gp.GRB.MAXIMIZE
+    assert model.NumQNZs == 0
+    assert model.ObjCon == 0.0
+    assert [variable.Obj for variable in variables] == [2.0, 0.0]
+
+    polarobi.set_objective(model, [(x, -2.0, "x_idx")], sense="min")
+    model.update()
+    assert model.ModelSense == gp.GRB.MINIMIZE
+    assert [variable.Obj for variable in variables] == [-2.0, -2.0]
+
+
+def test_set_objective_empty_frame_clears(model: gp.Model) -> None:
+    x = polarobi.add_var(model, obj=4.0)
+    model.ObjCon = 3.0
+    polarobi.set_objective(model, [x.head(0)])
+    model.update()
+    assert model.ModelSense == gp.GRB.MAXIMIZE
+    assert model.ObjCon == 0.0
+    assert model.getObjective().size() == 0
+
+
+@pytest.mark.parametrize("index", [-1, 1, None])
+def test_set_objective_invalid_index(model: gp.Model, index: int | None) -> None:
+    polarobi.add_var(model)
+    with pytest.raises(ValueError, match="objective variable indices"):
+        polarobi.set_objective(model, pl.DataFrame({"idx": [index]}))
+
+
+@pytest.mark.parametrize("pending", [False, True])
+@pytest.mark.parametrize("count", [1, 2])
+def test_set_objective_rejects_multiobjective_without_replacing(
+    model: gp.Model, pending: bool, count: int
+) -> None:
+    variable = model.addVar(obj=7.0)
+    model.ModelSense = gp.GRB.MINIMIZE
+    model.update()
+    for i in range(count):
+        model.setObjectiveN((i + 2) * variable + i + 3, i, priority=i + 1)
+    if not pending:
+        model.update()
+    with pytest.raises(ValueError, match="multi-objective"):
+        polarobi.set_objective(model, pl.DataFrame({"idx": [0]}), coef=99.0)
+    model.update()
+    assert model.IsMultiObj == 1
+    assert model.NumObj == count
+    assert model.ModelSense == gp.GRB.MINIMIZE
+    for i in range(count):
+        objective = model.getObjective(i)
+        assert objective.getCoeff(0) == i + 2
+        assert objective.getConstant() == i + 3
+
+
+def test_set_objective_rejects_pending_objective_count(model: gp.Model) -> None:
+    x = polarobi.add_var(model, obj=7.0)
+    model.update()
+    model.NumObj = 2
+    with pytest.raises(ValueError, match="multi-objective"):
+        polarobi.set_objective(model, x, coef=99.0)
+    model.update()
+    assert model.NumObj == 2
+    assert model.getObjective(0).getCoeff(0) == 7.0

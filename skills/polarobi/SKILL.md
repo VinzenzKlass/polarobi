@@ -6,9 +6,10 @@ description: Build Gurobi optimization models from polars DataFrames with polaro
 # polarobi
 
 polarobi adds variables and constraints to a regular `gurobipy.Model` straight from polars frames: one
-C API call per family, no Python object per term. The model stays a plain gurobipy model, so anything
-not covered here (objective sense, parameters, quadratic or general constraints, `setObjective`) is
-done with gurobipy as usual, in any mix.
+C API call per family, no Python object per term. Use `polarobi.set_objective` for linear objectives
+from frames. The model stays a plain gurobipy model, so parameters, quadratic objectives and quadratic
+or general constraints are done with gurobipy as usual, in any mix. `model.setObjective` remains
+available for objectives that are easier to write as gurobipy expressions.
 
 It is experimental and relies on private gurobipy internals. It supports one gurobipy minor version
 per release, so pin gurobipy next to it. When porting an existing model, check the result
@@ -22,6 +23,7 @@ Everything is a frame with an `idx` column:
 - `add_constrs` is called on a **terms** frame (one row per variable in a constraint: key columns,
   `idx`, coefficient), or `polarobi.add_constrs` on a list of them, and returns the **rows** (one per constraint) plus
   `idx`, the constraint's row index. `add_constr` / `polarobi.add_constr` adds a single constraint over all terms.
+- `polarobi.set_objective` replaces the objective with a linear sum over one or more terms frames.
 - `get` / `set` read and write attributes for every row via `idx`. They also work on any filtered or
   joined frame derived from one.
 
@@ -134,6 +136,38 @@ scalar, column name, `pl.Expr` or `pl.Series` evaluated against that frame; `var
 to a single frame. Sources need the `by` columns, extra columns are ignored, and key dtypes unify (`i32` with
 `i64`). Don't hand-build `pl.concat(..., how="vertical_relaxed")` terms frames for this.
 
+## Objectives
+
+```python
+polarobi.set_objective(model, [(shipments, "revenue"), (shortage, -pl.col("penalty"))])
+# Maximizes by default; pass sense="min" to minimize.
+```
+
+`polarobi.set_objective(model, terms, *, sense="max", var="idx", coef=1.0)` accepts a single frame
+or a sequence of sources: `frame` (coefficient `1.0`, index column `idx`), `(frame, coef)` or
+`(frame, coef, var)`. Coefficients accept scalars, column names, expressions and Series, evaluated
+against each original source. The `var` / `coef` keywords apply only to a single frame.
+String coefficients are literal column names, not regex selectors.
+
+Repeated variable indices have their coefficients summed. Each call **replaces the entire objective**:
+variables omitted from the terms get zero coefficients, and previous constant and quadratic terms
+are removed. Zero-row sources are skipped; if all supplied sources are empty, the objective is cleared.
+Non-empty sources require non-null integer indices or finite, integer-valued floating-point indices
+within the model's variable range; invalid indices raise `ValueError`.
+Polars validates and combines terms into a dense Arrow column, retaining left-to-right summation.
+Rust replaces the objective through Gurobi's C API, without Python variable handles or `LinExpr` objects.
+After checking the sense and already-visible multi-objective state, `set_objective` calls
+`model.update()` before term/coefficient validation, even without deletions, to detect pending objectives.
+This synchronizes pending model changes. Null/non-finite coefficients and non-finite sums raise
+`ValueError` before objective replacement; a validation failure leaves the objective unreplaced but
+does not undo synchronization.
+
+For objectives built with `obj=` in `add_vars`, set `model.ModelSense = gp.GRB.MAXIMIZE` as usual if
+needed. Use `model.setObjective` for quadratic objectives or gurobipy expressions, and gurobipy for
+multi-objective settings and other model parameters.
+`set_objective` rejects multi-objective models (including pending objectives and a single objective
+set through `setObjectiveN`) with `ValueError` before replacing anything.
+
 ## Results and attributes
 
 ```python
@@ -165,7 +199,8 @@ polarobi.add_constr(model, [(x, "q"), (extra, -1.0)], sense="<=", rhs=0.0)
 
 Removing elements with `model.remove(...)` shifts the indices of later elements after the next update,
 and old `idx` columns then point at the wrong elements. If the model has pending deletions, any polarobi
-call runs `model.update()` first to sync indices (otherwise polarobi leaves the model lazy). After
+call runs `model.update()` first to sync indices. Other calls leave the model lazy without deletions,
+except `set_objective`, which also updates before term/coefficient validation to detect pending objectives. After
 removals, re-read indices (for example `[v.index for v in grb(x).handles(model)]`) before reusing the
 frames.
 
