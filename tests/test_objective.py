@@ -18,10 +18,13 @@ def native_call(monkeypatch: pytest.MonkeyPatch) -> Mock:
 
 
 @pytest.mark.parametrize("index", [-0.5, 0.9, float("nan"), float("inf"), float("-inf")])
+@pytest.mark.parametrize("dtype", [pl.Float16, pl.Float64])
 @pytest.mark.parametrize("multi_source", [False, True])
-def test_set_objective_rejects_non_integer_indices(index: float, multi_source: bool) -> None:
+def test_set_objective_rejects_non_integer_indices(
+    index: float, dtype: type[pl.DataType], multi_source: bool
+) -> None:
     model = _model(1)
-    frame = pl.DataFrame({"variable": [index]})
+    frame = pl.DataFrame({"variable": pl.Series([index], dtype=dtype)})
     valid = pl.DataFrame({"idx": pl.Series([0], dtype=pl.UInt32)})
 
     with pytest.raises(ValueError, match="objective variable indices"):
@@ -75,6 +78,8 @@ def test_set_objective_rejects_source_dtypes_before_coercion(
         pl.UInt16,
         pl.UInt32,
         pl.UInt64,
+        pl.UInt128,
+        pl.Float16,
         pl.Float32,
         pl.Float64,
     ],
@@ -152,6 +157,43 @@ def test_set_objective_skips_empty_null_index_sources(native_call: Mock, source_
     assert native_call.call_args.args[2:] == (1, gp.GRB.MAXIMIZE)
 
 
+@pytest.mark.parametrize("source_order", ["single", "wrapped", "first", "last"])
+@pytest.mark.parametrize("dtype", [pl.UInt128, pl.Float16])
+def test_index_normalization_preserves_original_coefficient_arithmetic(
+    native_call: Mock, source_order: str, dtype: type[pl.DataType]
+) -> None:
+    if dtype == pl.UInt128:
+        index, nvars = 50_000, 50_001
+        coef = pl.col("idx") ** 5
+        expected = float(50_000**5)
+        normalized_dtype = pl.Int64
+    else:
+        index, nvars = 3, 4
+        coef = pl.col("idx") / 10
+        expected = 0.300048828125  # Float16 arithmetic, not widened Float32 arithmetic.
+        normalized_dtype = pl.Float32
+    frame = pl.DataFrame({"idx": pl.Series([index], dtype=dtype)})
+    model = _model(nvars)
+    valid = pl.DataFrame({"idx": pl.Series([0], dtype=pl.UInt32)})
+
+    if source_order == "single":
+        polarobi.set_objective(cast(gp.Model, model), frame, coef=coef)
+    elif source_order == "wrapped":
+        polarobi.set_objective(cast(gp.Model, model), [(frame, coef)])
+    elif source_order == "first":
+        polarobi.set_objective(cast(gp.Model, model), [(frame, coef), valid])
+    else:
+        polarobi.set_objective(cast(gp.Model, model), [valid, (frame, coef)])
+
+    native_call.assert_called_once()
+    sources: list[tuple[pl.Series, pl.Series]] = native_call.call_args.args[1]
+    indices, coefficients = sources[1 if source_order == "last" else 0]
+    assert indices.dtype == normalized_dtype
+    assert indices.to_list() == [index]
+    assert coefficients.to_list() == [expected]
+    assert frame.schema["idx"] == dtype
+
+
 def test_set_objective_uses_one_native_call_and_no_handles(native_call: Mock) -> None:
     model = _model(1)
     frame = pl.DataFrame({"idx": [0]})
@@ -186,6 +228,7 @@ def test_native_rejects_nonfinite_repeat_sum_before_model_access() -> None:
         pl.Series([2], dtype=pl.UInt8),
         pl.Series([2**64 - 1], dtype=pl.UInt64),
         pl.Series([2**127 - 1], dtype=pl.Int128),
+        pl.Series([2**128 - 1], dtype=pl.UInt128),
     ],
 )
 def test_native_rejects_integer_bounds_without_truncation(indices: pl.Series) -> None:

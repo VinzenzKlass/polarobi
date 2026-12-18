@@ -278,10 +278,12 @@ def set_objective(
             continue
         # Keep original index dtypes for Rust validation and original arithmetic for coefficients.
         indices = frame.get_column(source_var)
-        # Polars' Null Arrow export is invalid, and Int128 exports as Decimal128. Preserve nulls;
-        # oversized Int128 values become nulls, which native validation rejects.
-        if indices.dtype == pl.Null or indices.dtype == pl.Int128:
+        # Null/128-bit Arrow exports need normalization. Preserve nulls; oversized integers become
+        # nulls, which native validation rejects. Float16 widens exactly for the native reader.
+        if indices.dtype == pl.Null or indices.dtype == pl.Int128 or indices.dtype == pl.UInt128:
             indices = indices.cast(pl.Int64, strict=False)
+        elif indices.dtype == pl.Float16:
+            indices = indices.cast(pl.Float32)
         columns.append((indices, _column(frame, source_coef, pl.Float64)))
     _native.set_objective(
         model._cmodel,
