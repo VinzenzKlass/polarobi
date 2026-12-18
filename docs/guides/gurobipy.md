@@ -92,7 +92,10 @@ String coefficients are literal column names, even names such as `^cost$` or `*`
 expression explicitly if you want expression or selector behavior.
 The default sense is `"max"`; use `"min"` to minimize. Each call replaces the entire objective, including old
 coefficients on variables omitted from the terms, the constant and quadratic terms. An empty frame clears it.
-The function calls `model.update()` before replacement to detect pending multi-objective changes.
+After checking the sense and already-visible multi-objective state, the function calls `model.update()`
+before term/coefficient validation to detect pending multi-objective changes, even without deletions.
+This synchronizes pending model changes. A validation failure leaves the objective unreplaced but does
+not undo that synchronization.
 
 Coefficients are evaluated against each original source, before index conversion, so expressions retain the
 source's column dtypes and arithmetic. Non-empty sources accept non-null signed/unsigned integer indices or
@@ -105,10 +108,12 @@ if all supplied sources are empty, the objective is cleared.
 Polars validates and combines the terms into a dense Arrow objective column, preserving left-to-right
 summation order. Rust replaces the objective through Gurobi's C API. No Python variable handles,
 `LinExpr` or per-term Python lists are built.
-Null or non-finite coefficients and non-finite sums raise `ValueError` before any model changes.
+Null or non-finite coefficients and non-finite sums raise `ValueError` before objective replacement;
+pending model changes may already have been synchronized.
 Multi-objective models are not supported: `ValueError` is raised before replacement, including when
 additional objectives are still pending or `setObjectiveN` defines only objective zero. Existing
-objectives and sense are preserved. Use gurobipy's multi-objective API instead.
+objectives and sense are not replaced by this function, though pending changes may have been synchronized.
+Use gurobipy's multi-objective API instead.
 
 Model settings and objectives that are easier to write as gurobipy expressions still work as usual:
 

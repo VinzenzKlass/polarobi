@@ -156,7 +156,11 @@ Non-empty sources require non-null integer indices or finite, integer-valued flo
 within the model's variable range; invalid indices raise `ValueError`.
 Polars validates and combines terms into a dense Arrow column, retaining left-to-right summation.
 Rust replaces the objective through Gurobi's C API, without Python variable handles or `LinExpr` objects.
-Null/non-finite coefficients and non-finite sums raise `ValueError` before changing the model.
+After checking the sense and already-visible multi-objective state, `set_objective` calls
+`model.update()` before term/coefficient validation, even without deletions, to detect pending objectives.
+This synchronizes pending model changes. Null/non-finite coefficients and non-finite sums raise
+`ValueError` before objective replacement; a validation failure leaves the objective unreplaced but
+does not undo synchronization.
 
 For objectives built with `obj=` in `add_vars`, set `model.ModelSense = gp.GRB.MAXIMIZE` as usual if
 needed. Use `model.setObjective` for quadratic objectives or gurobipy expressions, and gurobipy for
@@ -195,7 +199,8 @@ polarobi.add_constr(model, [(x, "q"), (extra, -1.0)], sense="<=", rhs=0.0)
 
 Removing elements with `model.remove(...)` shifts the indices of later elements after the next update,
 and old `idx` columns then point at the wrong elements. If the model has pending deletions, any polarobi
-call runs `model.update()` first to sync indices (otherwise polarobi leaves the model lazy). After
+call runs `model.update()` first to sync indices. Other calls leave the model lazy without deletions,
+except `set_objective`, which also updates before term/coefficient validation to detect pending objectives. After
 removals, re-read indices (for example `[v.index for v in grb(x).handles(model)]`) before reusing the
 frames.
 

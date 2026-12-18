@@ -41,8 +41,6 @@ def add_var(
     """
     Add a single variable, returning a one-row frame with its column index `idx`.
     Does not call `model.update()`, unless the model has pending deletions.
-    Multi-objective models, including pending objectives, are rejected without replacing any
-    objective. Use gurobipy's multi-objective API for those models.
 
     :param model: The Gurobi model to add the variable to.
     :param lb: Lower bound for the variable.
@@ -247,7 +245,11 @@ def set_objective(
     their coefficients are summed. Variables not present in the terms get a zero coefficient.
     Previous constant and quadratic objective terms are removed. An empty frame clears the
     objective; zero-row sources are skipped, even if their index column has dtype Null.
-    Calls `model.update()` before replacement so pending multi-objective changes can be detected.
+    Calls `model.update()` before term/coefficient validation to detect pending multi-objective
+    changes, even without pending deletions. This synchronizes pending model changes; a validation
+    failure leaves the objective unreplaced but does not undo that synchronization.
+    Multi-objective models, including pending objectives, are rejected without replacing any
+    objective. Use gurobipy's multi-objective API for those models.
 
     Non-empty sources require non-null signed/unsigned integer indices or finite, integer-valued
     floating-point indices. Every index must satisfy `0 <= index < number of model variables`,
@@ -264,7 +266,8 @@ def set_objective(
     :param coef: Coefficient for each term when `terms` is a single DataFrame.
     :raises ValueError: Multi-objective model, invalid sense, empty source sequence, invalid indices
         or a coefficient Series whose length differs from the source's row count. Null/non-finite
-        coefficients and non-finite sums are also rejected before changing the model.
+        coefficients and non-finite sums are also rejected before replacing the objective;
+        pending model changes may already have been synchronized by `model.update()`.
     """
     if sense not in ("max", "min"):
         raise ValueError('sense must be "max" or "min"')
