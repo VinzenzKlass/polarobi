@@ -128,8 +128,8 @@ For several variable families, `polarobi.sum` accepts the same term sources as `
 ```python
 import polarobi
 
-load = polarobi.sum([(x_dist, "quantity"), (x_stock, "quantity")], by=("factory", "week"))
-load.add_constrs(model, factories, sense="<=", rhs="max_quantity")
+load = polarobi.sum([(x_dist, "quantity"), (x_stock, "quantity")], by="factory")
+load.add_constrs(model, factories, sense="<=", rhs="capacity")
 ```
 
 Both return a `GroupedExpr` backed by a frame of per-key variable and coefficient lists, not Python
