@@ -22,7 +22,9 @@ _SENSE = {
     "==": ord("="),
 }
 _ROW = "__polarobi_row"
-_constr_columns = tuple(_ROW + column for column in ("vars", "coefs", "sense", "rhs", "name"))
+_constr_columns = tuple(
+    _ROW + column for column in ("vars", "coefs", "sense", "rhs", "name", "rhsvar", "rhscoef")
+)
 _INDEX_TYPES = (pl.Int32, pl.UInt32)
 # Names go to the native calls with their C terminator, which then read them in place.
 _NUL = "\0"
