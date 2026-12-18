@@ -9,6 +9,7 @@ model: polarobi validates before the single Gurobi call and only registers handl
 
 import datetime
 from collections.abc import Callable, Iterator
+from decimal import Decimal
 
 import gurobipy as gp
 import polarobi
@@ -19,7 +20,7 @@ from hypothesis import strategies as st
 
 from tests.harness import native, reference
 from tests.harness.compare import assert_identical
-from tests.harness.specs import AddConstr, AddConstrs, AddVar, AddVars, GetAttr
+from tests.harness.specs import AddBounds, AddConstr, AddConstrs, AddVar, AddVars, GetAttr
 from tests.harness.strategies import key_frames
 
 _ENV = gp.Env(params={"OutputFlag": 0, "Threads": 1})
@@ -57,6 +58,40 @@ def test_duplicate_keys_in_vars(models: tuple[gp.Model, gp.Model]) -> None:
     spec = AddVars(pl.DataFrame({"k": ["a", "b", "a"]}), name="x")
     _both_raise(
         KeyError, models, lambda m: native.add_vars(m, spec), lambda m: reference.add_vars(m, spec)
+    )
+
+
+@pytest.mark.parametrize("activation", [True, 1.0, Decimal("1.0000000000000000001")])
+def test_bounds_activation_dtype_changes_nothing(
+    models: tuple[gp.Model, gp.Model], activation: bool | float | Decimal
+) -> None:
+    spec = AddBounds(
+        pl.DataFrame({"k": [1], "idx": [0]}),
+        pl.DataFrame({"k": [1], "y_idx": [activation]}),
+        ("k",),
+        ub=5.0,
+        active="y_idx",
+    )
+    _both_raise(
+        ValueError,
+        models,
+        lambda m: native.add_bounds(m, spec),
+        lambda m: reference.add_bounds(m, spec),
+    )
+
+
+@pytest.mark.parametrize("column", ["__polarobi_row_id", "__polarobi_rowrhs"])
+def test_bounds_reserved_columns_changes_nothing(
+    models: tuple[gp.Model, gp.Model], column: str
+) -> None:
+    spec = AddBounds(
+        pl.DataFrame({"k": [1], "idx": [0]}), pl.DataFrame({"k": [1], column: [17]}), ("k",), ub=5.0
+    )
+    _both_raise(
+        ValueError,
+        models,
+        lambda m: native.add_bounds(m, spec),
+        lambda m: reference.add_bounds(m, spec),
     )
 
 

@@ -165,6 +165,40 @@ def test_set_objective_multi_source(
     benchmark.pedantic(set_objective, setup=setup)
 
 
+@pytest.mark.parametrize("active", [None, "y_idx"])
+@pytest.mark.parametrize("multi_source", [False, True])
+def test_add_bounds(
+    benchmark: BenchmarkFixture,
+    env: gp.Env,
+    keys: pl.DataFrame,
+    active: str | None,
+    multi_source: bool,
+) -> None:
+    """Lower/upper grouped bounds, optionally activated and spanning two sources."""
+
+    def setup() -> tuple[tuple[Any, ...], dict[str, Any]]:
+        (model, x), _ = with_vars(env, keys)()
+        rows = keys.select("i").unique(maintain_order=True)
+        if active is not None:
+            rows = grb(rows).add_vars(model, by=("i",), vtype="B", idx=active)
+        sources = [(x.filter(pl.col("j") < 5), "cost"), (x.filter(pl.col("j") >= 5), "cost")]
+        return (model, x, rows, sources), {}
+
+    def add(
+        model: gp.Model, x: pl.DataFrame, rows: pl.DataFrame, sources: list[polarobi.Source]
+    ) -> None:
+        if multi_source:
+            polarobi.add_bounds(
+                model, sources, rows, by="i", lb=1.0, ub=10.0, active=active, name="bounds"
+            )
+        else:
+            grb(x).add_bounds(
+                model, rows, by="i", lb=1.0, ub=10.0, active=active, coef="cost", name="bounds"
+            )
+
+    benchmark.pedantic(add, setup=setup)
+
+
 def test_set(benchmark: BenchmarkFixture, env: gp.Env, keys: pl.DataFrame) -> None:
     """A float attribute from a column, one from a scalar, and an int attribute from a column."""
 

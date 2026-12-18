@@ -10,7 +10,16 @@ import gurobipy as gp
 import polarobi as polarobi  # registers df.grb
 import polars as pl
 
-from tests.harness.specs import AddConstr, AddConstrs, AddVar, AddVars, GetAttr, Kind, SetAttr
+from tests.harness.specs import (
+    AddBounds,
+    AddConstr,
+    AddConstrs,
+    AddVar,
+    AddVars,
+    GetAttr,
+    Kind,
+    SetAttr,
+)
 
 
 def add_var(model: gp.Model, spec: AddVar) -> pl.DataFrame:
@@ -72,6 +81,36 @@ def add_constrs(model: gp.Model, spec: AddConstrs) -> pl.DataFrame:
         idx=spec.idx,
     )
     return result
+
+
+def add_bounds(model: gp.Model, spec: AddBounds) -> pl.DataFrame:
+    if isinstance(spec.terms, pl.DataFrame):
+        result: pl.DataFrame = spec.terms.grb.add_bounds(
+            model,
+            spec.rows,
+            by=spec.by,
+            lb=spec.lb,
+            ub=spec.ub,
+            active=spec.active,
+            name=spec.name,
+            var=spec.var,
+            coef=spec.coef,
+            drop_empty=spec.drop_empty,
+            idx=spec.idx,
+        )
+        return result
+    return polarobi.add_bounds(
+        model,
+        spec.terms,
+        spec.rows,
+        by=spec.by,
+        lb=spec.lb,
+        ub=spec.ub,
+        active=spec.active,
+        name=spec.name,
+        drop_empty=spec.drop_empty,
+        idx=spec.idx,
+    )
 
 
 def set_attr(model: gp.Model, spec: SetAttr) -> None:
