@@ -19,6 +19,7 @@ import polars as pl
 from hypothesis import strategies as st
 
 from tests.harness.specs import (
+    AddBounds,
     AddConstr,
     AddConstrs,
     AddVar,
@@ -208,6 +209,46 @@ def add_constrs_specs(draw: st.DrawFn, num_vars: int) -> AddConstrs:
         drop_empty=draw(st.booleans()),
         idx=draw(st.sampled_from(["idx", "row"])),
         cached=draw(st.booleans()),
+    )
+
+
+@st.composite
+def add_bounds_specs(draw: st.DrawFn, num_vars: int) -> AddBounds:
+    base = draw(add_constrs_specs(num_vars).filter(lambda spec: bool(spec.by)))
+    rows = (
+        base.rows
+        if base.rows is not None
+        else base.terms.select(base.by).unique(maintain_order=True)
+    )
+    rows, lb = draw(into_columns(rows, "lower", st.sampled_from([-5.0, 0.0, 2.0, float("-inf")])))
+    rows, ub = draw(into_columns(rows, "upper", st.sampled_from([0.0, 5.0, 10.0, float("inf")])))
+    if lb is None and ub is None:
+        ub = 5.0
+    active = draw(st.sampled_from([None, "activation", "idx"]))
+    if active is not None:
+        indices = draw(
+            st.lists(st.integers(0, num_vars - 1), min_size=rows.height, max_size=rows.height)
+        )
+        rows = rows.with_columns(
+            pl.Series(active, indices, dtype=draw(st.sampled_from(_INDEX_DTYPES)))
+        )
+    terms = base.terms
+    sources = (
+        (terms.slice(0, terms.height // 2), base.coef, base.var),
+        (terms.slice(terms.height // 2), base.coef, base.var),
+    )
+    return AddBounds(
+        terms=sources if draw(st.booleans()) else terms,
+        rows=draw(layouts(rows)),
+        by=base.by,
+        lb=lb,
+        ub=ub,
+        active=active,
+        name=draw(_names(list(base.by))),
+        var=base.var,
+        coef=base.coef,
+        drop_empty=draw(st.booleans()),
+        idx="c_idx",
     )
 
 

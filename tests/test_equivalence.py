@@ -87,6 +87,14 @@ class Equivalence(RuleBasedStateMachine):
         reference.set_attr(self.reference, spec)
         native.set_attr(self.native, spec)
 
+    @precondition(lambda self: 0 < self.count("var") and self.count("constr") < _MAX_ELEMENTS)
+    @rule(data=st.data())
+    def add_bounds(self, data: st.DataObject) -> None:
+        spec = data.draw(strategies.add_bounds_specs(self.count("var")))
+        want = reference.add_bounds(self.reference, spec)
+        got = native.add_bounds(self.native, spec)
+        assert_frame_equal(got, want)
+
     @precondition(lambda self: self.count("var") > 0)
     @rule(data=st.data(), kind=st.sampled_from(["var", "constr"]))
     def get_attr(self, data: st.DataObject, kind: Kind) -> None:

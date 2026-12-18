@@ -7,8 +7,8 @@ description: API reference of the functions and types exported by the polarobi m
 
 Functions and types importable from `polarobi` directly. Like the [`DataFrame.grb`](namespace.md) methods, the
 model operations take the gurobipy model as their first argument and identify variables and constraints by an
-`idx` column. `add_constr`, `add_constrs` and `set_objective` also accept a list of term sources, for constraints
-and objectives that span several variable families.
+`idx` column. For constraints and objectives that span several variable families, pass a list of term
+sources to `add_constr`, `add_constrs`, `add_bounds` or `set_objective`.
 
 ::: polarobi._api
     options:
@@ -18,6 +18,7 @@ and objectives that span several variable families.
             - ObjectiveSense
             - add_constr
             - add_constrs
+            - add_bounds
             - Coef
             - IntoColumn
             - Sense

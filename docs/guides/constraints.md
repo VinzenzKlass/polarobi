@@ -228,6 +228,78 @@ selectors such as `pl.last()`, are evaluated against the original rows before in
 are added.
 
 
+## Bounds and Activation
+
+`add_bounds` adds lower and/or upper constraints on the same grouped expression. Bounds accept
+scalars, column names, expressions or Series, evaluated against the required rows frame.
+
+Polars groups the terms once, aligns both bounds and appends any activation terms.
+The existing native constraint routine inserts both sides in one Gurobi C API call.
+No Python object is created per expression term.
+
+```python
+bounds = grb(x).add_bounds(
+    model, factories, by="factory", lb="minimum", ub="capacity", coef="quantity", name="capacity"
+)
+```
+
+With `active="y_idx"`, the rows frame also holds the index of an activation variable. This creates
+`minimum * y <= sum(quantity * x) <= capacity * y`, moving the activation terms to the left:
+
+```python
+y = grb(factories).add_vars(model, by=("factory",), vtype="B", idx="y_idx")
+bounds = grb(x).add_bounds(
+    model,
+    y,
+    by="factory",
+    lb="minimum",
+    ub="capacity",
+    active="y_idx",
+    coef="quantity",
+    name="capacity",
+)
+
+# Several variable families use the same source forms as add_constrs:
+polarobi.add_bounds(
+    model,
+    [(x_dist, "quantity"), (x_stock, "quantity")],
+    y,
+    by="factory",
+    lb="minimum",
+    ub="capacity",
+    active="y_idx",
+)
+```
+
+This is a linear bound formulation, not an indicator constraint. With finite bounds and a binary
+activation, `y=0` forces the expression to zero; `y=1` applies the given bounds. Choose bounds that
+are valid for your model. A continuous activation variable is allowed and scales the bounds linearly.
+The activation **indices** must have an integer dtype and no nulls. Float, Decimal and Boolean
+columns are rejected before conversion, even when their values look integral. Bounds and name
+expressions see only the original rows, never internal activation columns.
+
+Omit `lb` or `ub` to create only the other side. Lower bounds at negative infinity and upper bounds
+at positive infinity are omitted. Null and NaN bounds are rejected before any constraint is added.
+Repeated keys in rows create separate bounds with their own activation indices, without combining
+activation terms across those rows. Empty expression rows are dropped by default, even if they have
+activation indices; use `drop_empty=False` to retain them.
+
+The return frame contains the original rows, `bound="lb"` or `bound="ub"`, and constraint indices
+`idx`. Lower constraints come first, then upper constraints, each in rows order. The `bound` column
+is reserved. String names become `capacity_lb[f1]` and `capacity_ub[f1]`; name expressions are used
+as given for each side. Output columns must not overwrite existing rows columns. In particular, when
+the activation indices are in the usual `idx` column, choose a different output index:
+
+```python
+grb(x).add_bounds(model, activation_rows, by="factory", ub="capacity", active="idx", idx="c_idx")
+```
+
+This retains the activation `idx` and adds constraint indices in `c_idx`. Using `active="idx"` with
+the default output `idx` raises `ValueError` before the model is changed.
+Columns starting with the internal prefix `__polarobi_row` are also rejected in rows and as output
+indices before model mutation, rather than overwriting or dropping caller data.
+
+
 ## A Single Constraint
 
 `add_constr` sums every term into one constraint and returns a one-row frame with its `idx`. A global limit on air
