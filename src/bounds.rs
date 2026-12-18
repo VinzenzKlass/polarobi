@@ -420,4 +420,36 @@ mod tests {
             Err(InvalidBounds::Shape)
         ));
     }
+
+    #[test]
+    fn maximum_activation_index_is_rejected_before_expansion() {
+        assert!(matches!(
+            expand(
+                &[0],
+                &[0],
+                &[1.0],
+                6,
+                Some(&[1.0]),
+                None,
+                Some(&[c_int::MAX])
+            ),
+            Err(InvalidBounds::Index(c_int::MAX))
+        ));
+    }
+
+    #[test]
+    fn maximum_term_index_is_rejected_before_expansion() {
+        assert!(matches!(
+            expand(
+                &[0],
+                &[c_int::MAX],
+                &[1.0],
+                6,
+                None,
+                Some(&[1.0]),
+                Some(&[0])
+            ),
+            Err(InvalidBounds::Index(c_int::MAX))
+        ));
+    }
 }

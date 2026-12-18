@@ -215,7 +215,7 @@ pub fn validate(cbeg: &[usize], cind: &[c_int], n_vars: usize) -> Result<usize, 
     if low < 0 {
         return Err(Invalid::Index(low));
     }
-    let width = usize::try_from(high + 1).unwrap_or_default();
+    let width = usize::try_from(i64::from(high) + 1).map_err(|_| Invalid::Index(high))?;
     if width > n_vars {
         return Err(Invalid::Index(high));
     }
@@ -446,6 +446,20 @@ mod tests {
             validate(&[0], &[c_int::MIN], 3),
             Err(Invalid::Index(c_int::MIN))
         );
+    }
+
+    #[test]
+    fn validate_maximum_c_int_without_overflow_or_allocation() {
+        assert_eq!(
+            validate(&[0], &[c_int::MAX], 6),
+            Err(Invalid::Index(c_int::MAX))
+        );
+        assert_eq!(
+            validate(&[], &[c_int::MAX], 6),
+            Err(Invalid::Index(c_int::MAX))
+        );
+        let width = usize::try_from(c_int::MAX).unwrap() + 1;
+        assert_eq!(validate(&[0], &[c_int::MAX], width), Ok(width));
     }
 
     /// Each row with its repeats summed, in order of first appearance.

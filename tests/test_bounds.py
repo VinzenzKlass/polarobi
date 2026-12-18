@@ -341,6 +341,26 @@ def test_native_arrow_expansion_without_solver(layout: str) -> None:
     assert pl.Series(prepared.names).to_list() == ["lb[b]\0", "lb[c]\0", "ub[a]\0", "ub[c]\0"]
 
 
+@pytest.mark.parametrize("activation", [False, True])
+@pytest.mark.parametrize("dtype", [pl.Int32, pl.UInt32])
+def test_maximum_index_rejected_without_solver(
+    fake_model: tuple[gp.Model, MagicMock],
+    activation: bool,
+    dtype: type[pl.Int32] | type[pl.UInt32],
+) -> None:
+    model, native = fake_model
+    maximum = 2**31 - 1
+    terms = pl.DataFrame(
+        {"k": [1], "idx": [0 if activation else maximum]}, schema_overrides={"idx": dtype}
+    )
+    rows = pl.DataFrame(
+        {"k": [1], "y_idx": [maximum if activation else 0]}, schema_overrides={"y_idx": dtype}
+    )
+    with pytest.raises(gp.GurobiError, match=f"Variable index {maximum} out of range"):
+        grb(terms).add_bounds(model, rows, by="k", lb=1.0, ub=2.0, active="y_idx")
+    native.assert_not_called()
+
+
 def _prepared_rows(prepared: _native.PreparedBounds) -> tuple[list[list[int]], list[list[float]]]:
     offsets = pl.Series(prepared.offsets).to_list()
     indices = pl.Series(prepared.indices).to_list()
