@@ -119,8 +119,8 @@ depend on a particular name format, pass an expression, such as
 Compare both models on representative inputs before switching:
 
 ```python
-for m in (old_model, new_model):
-    m.update()
+old_model.update()
+new_model.update()
 
 assert old_model.NumVars == new_model.NumVars
 assert old_model.NumConstrs == new_model.NumConstrs
