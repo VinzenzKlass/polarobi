@@ -5,8 +5,9 @@ import gurobipy as gp
 import polars as pl
 
 from . import _handles, _native
+from ._models import IntoColumn as IntoColumn
+from ._models import Var
 
-type IntoColumn = pl.Series | pl.Expr | str | float | int
 type Coef = IntoColumn
 type Sense = Literal["<", "<=", ">", ">=", "=", "=="]
 type Source = pl.DataFrame | tuple[pl.DataFrame, Coef] | tuple[pl.DataFrame, Coef, str]
@@ -22,6 +23,10 @@ _SENSE = {
     "==": ord("="),
 }
 _ROW = "__polarobi_row"
+_all = "__polarobi_all"
+_constr_columns = tuple(
+    _ROW + column for column in ("vars", "coefs", "sense", "rhs", "name", "rhsvar", "rhscoef")
+)
 _INDEX_TYPES = (pl.Int32, pl.UInt32)
 # Names go to the native calls with their C terminator, which then read them in place.
 _NUL = "\0"
@@ -142,7 +147,7 @@ def add_constrs(
     *,
     by: str | Sequence[str],
     sense: Sense | pl.Series | pl.Expr,
-    rhs: IntoColumn = 0.0,
+    rhs: IntoColumn | Var = 0.0,
     name: str | pl.Expr | None = None,
     var: str = "idx",
     coef: IntoColumn = 1.0,
@@ -161,7 +166,8 @@ def add_constrs(
     :param by: Columns to use as keys for grouping terms into constraints.
     :param sense: Constraint sense: `<` or `<=` (less than or equal), `>` or `>=`
         (greater than or equal), or `=` or `==` (equal).
-    :param rhs: Right-hand side for constraints.
+    :param rhs: Right-hand side for constraints. `polarobi.var(column, coef=1.0)` references
+        a variable in each row; its coefficient is evaluated against the rows frame.
     :param name: Name for constraints.
     :param var: Column name for variable indices when `terms` is a single DataFrame.
     :param coef: Coefficient for each term when `terms` is a single DataFrame.
@@ -169,13 +175,16 @@ def add_constrs(
     :param idx: Column name for constraint indices.
     :return: DataFrame with added constraints.
     """
-    by = [by] if isinstance(by, str) else list(by)
-    if not isinstance(terms, pl.DataFrame):
-        # Each source is `frame`, `(frame, coef)` or `(frame, coef, var)`: one terms frame.
-        terms, var, coef = _concat_sources(terms, by), _ROW + "var", _ROW + "coef"
-    if not by:
-        return _add_constr_over_all(model, terms, rows, sense, rhs, name, var, coef, idx)
-    _sync(model)
+    by = (by,) if isinstance(by, str) else tuple(by)
+    grouped = prepare_constr_terms(terms, by=by, coef=coef, var=var)
+    return add_grouped_constrs(
+        model, grouped, rows, by=by, sense=sense, rhs=rhs, name=name, drop_empty=drop_empty, idx=idx
+    )
+
+
+def _group_terms(
+    terms: pl.DataFrame, by: Sequence[str], var: str, coef: IntoColumn
+) -> pl.DataFrame:
     vars_, coefs = _ROW + "vars", _ROW + "coefs"
     index = pl.col(var)
     if not isinstance(terms.schema.get(var), _INDEX_TYPES):
@@ -184,21 +193,98 @@ def add_constrs(
     # One list of variables and one of coefficients per key, keys in order of first appearance
     # and terms in their order. The lists are the CSR Gurobi takes: Arrow stores a list column
     # as one flat array of items plus the offset of each row into it.
-    grouped = terms.group_by(by, maintain_order=True).agg(vars_, coefs)
+    return terms.group_by(by, maintain_order=True).agg(vars_, coefs)
+
+
+def prepare_constr_terms(
+    term_sources: pl.DataFrame | Sequence[Source],
+    *,
+    by: Sequence[str],
+    coef: IntoColumn = 1.0,
+    var: str = "idx",
+) -> pl.DataFrame:
+    """Evaluate term inputs and group Arrow-backed variable/coefficient lists in key order."""
+    if isinstance(term_sources, pl.DataFrame) and by:
+        terms = term_sources
+    else:
+        # Resolve selectors against the original frame before adding the synthetic key.
+        sources = (
+            ((term_sources, coef, var),) if isinstance(term_sources, pl.DataFrame) else term_sources
+        )
+        terms = _concat_sources(sources, by)
+        var, coef = _ROW + "var", _ROW + "coef"
+    if not by:
+        terms = terms.with_columns(pl.lit(True).alias(_all))
+    return _group_terms(terms, by or (_all,), var, coef)
+
+
+def add_grouped_constrs(
+    model: gp.Model,
+    grouped: pl.DataFrame,
+    rows: pl.DataFrame | None = None,
+    *,
+    by: Sequence[str],
+    sense: Sense | pl.Series | pl.Expr,
+    rhs: IntoColumn | Var = 0.0,
+    name: str | pl.Expr | None = None,
+    drop_empty: bool = True,
+    idx: str = "idx",
+) -> pl.DataFrame:
+    """Align a prepared terms frame and insert it through the shared native call."""
+    if not by:
+        if rows is not None:
+            raise ValueError("rows need key columns: pass `by`")
+        name = pl.lit(name) if isinstance(name, str) else name
+    aligned = align_constr_rows(
+        grouped, rows, by=by or (_all,), sense=sense, rhs=rhs, name=name, drop_empty=drop_empty
+    )
+    added = insert_constr_rows(model, aligned, idx=idx)
+    # A requested index with the synthetic key's name replaces that key and must be kept.
+    return added if by or idx == _all else added.drop(_all)
+
+
+def align_constr_rows(
+    grouped: pl.DataFrame,
+    rows: pl.DataFrame | None = None,
+    *,
+    by: Sequence[str],
+    sense: Sense | pl.Series | pl.Expr,
+    rhs: IntoColumn | Var = 0.0,
+    name: str | pl.Expr | None = None,
+    drop_empty: bool = True,
+) -> pl.DataFrame:
+    """Evaluate row inputs before attaching grouped lists; never modify a model."""
+    vars_, coefs = _ROW + "vars", _ROW + "coefs"
     given = rows is not None
     if rows is None:
-        rows = grouped
+        # Inferred row expressions see only keys, never the internal term lists.
+        rows = grouped.select(*by)
+    if conflicts := set(_constr_columns).intersection(rows.columns):
+        raise ValueError(
+            "rows must not contain reserved constraint columns: " + ", ".join(sorted(conflicts))
+        )
     # Per-row inputs are evaluated against `rows` as given, so a Series lines up with it, and
     # are then dropped along with rows that have no terms. gurobipy turns a -0.0 bound into 0.0
     # (polars simplifies `x + 0.0` to `x`, so that does not work here).
     names = _names(rows, name, by)
-    bound = _column(rows, rhs, pl.Float64)
+    senses = _sense(rows, sense)
+    if isinstance(rhs, Var):
+        rhs_index = rows.get_column(rhs.column)
+        if not rhs_index.dtype.is_integer():
+            raise TypeError("RHS variable indices must have an integer dtype")
+        rows = rows.with_columns(
+            rhs_index.cast(pl.Int32).alias(_ROW + "rhsvar"),
+            (-_column(rows, rhs.coef, pl.Float64)).alias(_ROW + "rhscoef"),
+        )
+        bound = _column(rows, 0.0, pl.Float64)
+    else:
+        bound = _column(rows, rhs, pl.Float64)
     rows = rows.with_columns(
         bound.to_frame()
         .select(pl.when(bound == 0).then(0.0).otherwise(bound))
         .to_series()
         .alias(_ROW + "rhs"),
-        _sense(rows, sense).alias(_ROW + "sense"),
+        senses.alias(_ROW + "sense"),
         *([] if names is None else [names.alias(_ROW + "name")]),
     )
     if given:
@@ -213,19 +299,35 @@ def add_constrs(
         )
         if not drop_empty:
             rows = rows.with_columns(pl.col(vars_).fill_null([]), pl.col(coefs).fill_null([]))
+    else:
+        rows = rows.with_columns(grouped.get_column(vars_), grouped.get_column(coefs))
+    if isinstance(rhs, Var):
+        # Append after LHS alignment: repeated rows retain their own RHS and empty-row policy.
+        rows = rows.with_columns(
+            pl.concat_list(pl.col(vars_).cast(pl.List(pl.Int32)), pl.col(_ROW + "rhsvar")).alias(
+                vars_
+            ),
+            pl.concat_list(pl.col(coefs), pl.col(_ROW + "rhscoef")).alias(coefs),
+        )
+    return rows
+
+
+def insert_constr_rows(model: gp.Model, rows: pl.DataFrame, *, idx: str = "idx") -> pl.DataFrame:
+    """Insert aligned Arrow list columns and register gurobipy handles in one native call."""
+    _sync(model)
     n, start = rows.height, len(model._constrs)
     _native.add_constrs(
         model._cmodel,
-        rows.get_column(vars_),
-        rows.get_column(coefs),
+        rows.get_column(_ROW + "vars"),
+        rows.get_column(_ROW + "coefs"),
         rows.get_column(_ROW + "sense"),
         rows.get_column(_ROW + "rhs"),
         len(model._internal_vars),
-        names=None if names is None else rows.get_column(_ROW + "name"),
+        names=rows.get_column(_ROW + "name") if _ROW + "name" in rows.columns else None,
         **_handles.target(model, "constr"),
     )
     _handles.added(model, "constr", n)
-    hidden = [c for c in rows.columns if c.startswith(_ROW)]
+    hidden = [c for c in _constr_columns if c in rows.columns]
     return rows.drop(hidden).with_columns(_index(start, n).alias(idx))
 
 
@@ -322,30 +424,6 @@ def set_objective(
     _native.set_objective(
         model._cmodel, objective, gp.GRB.MAXIMIZE if sense == "max" else gp.GRB.MINIMIZE
     )
-
-
-def _add_constr_over_all(
-    model: gp.Model,
-    terms: pl.DataFrame,
-    rows: pl.DataFrame | None,
-    sense: Sense | pl.Series | pl.Expr,
-    rhs: IntoColumn,
-    name: str | pl.Expr | None,
-    var: str,
-    coef: IntoColumn,
-    idx: str,
-) -> pl.DataFrame:
-    """Without key columns, all terms form a single constraint."""
-    if rows is not None:
-        raise ValueError("rows need key columns: pass `by`")
-    key = "__polarobi_all"
-    terms = terms.with_columns(pl.lit(True).alias(key))
-    # A plain name, not `name[True]`, as gurobipy names a constraint without keys.
-    name = pl.lit(name) if isinstance(name, str) else name
-    added = add_constrs(
-        model, terms, by=key, sense=sense, rhs=rhs, name=name, var=var, coef=coef, idx=idx
-    )
-    return added.drop(key)
 
 
 def _concat_sources(sources: Sequence[Source], by: Sequence[str]) -> pl.DataFrame:
@@ -515,7 +593,7 @@ def _key_text(column: str, dtype: pl.DataType) -> pl.Expr:
     """A key as gurobipy writes it into names: `str()` of the Python value."""
     value = pl.col(column)
     if dtype == pl.Null:
-        return pl.lit("None")
+        return value.cast(pl.String).fill_null("None")
     if dtype == pl.Boolean:
         text = pl.when(value).then(pl.lit("True")).otherwise(pl.lit("False"))
     elif dtype.is_integer() or isinstance(dtype, (pl.String, pl.Date)):

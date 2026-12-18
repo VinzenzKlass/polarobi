@@ -120,14 +120,22 @@ grb(terms).add_constrs(
 #   ∀ f:  Σ_{a} qty_a · x_a[a] + Σ_{b} qty_b · x_b[b] <= 100   (a, b terms of factory f)
 polarobi.add_constrs(model, [(x_a, "qty"), (x_b, "qty")], by="factory", sense="<=", rhs=100.0)
 
-# Variable on the right-hand side moves left with a negated coef: sum(q*x) >= moq*y  ->  sum(q*x) - moq*y >= 0
-polarobi.add_constrs(
-    model, [(x, "quantity"), (y, -pl.col("moq"))], by="group", sense=">=", rhs=0.0, name="moq"
+# One RHS variable per constraint row: sum(q*x) >= moq*y.
+# y contains group, moq and the integer variable index y_idx.
+grb(x).add_constrs(
+    model,
+    y,
+    by="group",
+    coef="quantity",
+    sense=">=",
+    rhs=polarobi.var("y_idx", coef="moq"),
+    name="moq",
 )
-
-# Big-M linking x <= M*y per site: same pattern, y with coef=-M
-#   ∀ s:  x_s - M · y_s <= 0
 ```
+
+`polarobi.var(column, coef=1.0)` reads the index and coefficient from each constraint row, even
+when keys repeat. It works with frame, module and grouped `add_constrs`. Without explicit rows,
+only grouping keys are available. Use a distinct output `idx` to preserve the RHS variable index.
 
 `polarobi.add_constrs(model, terms, rows=None, *, by, sense, rhs=0.0, name=None, var="idx", coef=1.0,
 drop_empty=True, idx="idx")` is the same call as `grb(terms).add_constrs(model, rows, ...)`, but `terms` may
@@ -135,6 +143,18 @@ also be a list of sources: `frame` (coef 1, index `idx`), `(frame, coef)` or `(f
 scalar, column name, `pl.Expr` or `pl.Series` evaluated against that frame; `var` / `coef` keywords only apply
 to a single frame. Sources need the `by` columns, extra columns are ignored, and key dtypes unify (`i32` with
 `i64`). Don't hand-build `pl.concat(..., how="vertical_relaxed")` terms frames for this.
+
+### Reuse grouped terms
+
+When several constraint families use the same sum, group once with `grb(x).sum` or use
+`polarobi.sum([(x, "quantity"), stock], by="factory")` for multiple sources. Both return a
+`GroupedExpr`. Only `add_constrs` modifies the model. Rebuild the sum if variable indices change.
+
+```python
+load = grb(x).sum(by="factory", coef="quantity")
+load.add_constrs(model, capacity, sense="<=", rhs="capacity", name="cap")
+load.add_constrs(model, targets, sense=">=", rhs="minimum", name="minimum")
+```
 
 ## Objectives
 
