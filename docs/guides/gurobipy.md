@@ -100,6 +100,9 @@ Boolean, string, temporal, decimal and nested index dtypes are rejected before a
 Invalid indices raise `ValueError`, as do an invalid sense, an empty source sequence or a coefficient Series
 with the wrong length. Zero-row sources are ignored, including frames with a Null-typed index column;
 if all supplied sources are empty, the objective is cleared.
+The prepared Arrow columns go to Rust, which validates indices and sums repeats before replacing the
+objective through Gurobi's C API. No Python variable handles, `LinExpr` or per-term Python lists are built.
+Null or non-finite coefficients and non-finite sums raise `ValueError` before any model changes.
 
 Model settings and objectives that are easier to write as gurobipy expressions still work as usual:
 

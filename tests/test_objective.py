@@ -1,4 +1,4 @@
-"""Objective input validation must not require a running Gurobi environment."""
+"""Objective preparation and native validation without a running Gurobi environment."""
 
 from typing import cast
 from unittest.mock import Mock
@@ -7,16 +7,20 @@ import gurobipy as gp
 import polarobi
 import polars as pl
 import pytest
-from polarobi import _api
+from polarobi import _native
+
+
+@pytest.fixture
+def native_call(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    call = Mock()
+    monkeypatch.setattr(_native, "set_objective", call)
+    return call
 
 
 @pytest.mark.parametrize("index", [-0.5, 0.9, float("nan"), float("inf"), float("-inf")])
 @pytest.mark.parametrize("multi_source", [False, True])
-def test_set_objective_rejects_non_integer_indices(
-    monkeypatch: pytest.MonkeyPatch, index: float, multi_source: bool
-) -> None:
-    model = Mock(_internal_vars=[object()], _has_pending_deletions=Mock(return_value=False))
-    monkeypatch.setattr(gp, "LinExpr", Mock())
+def test_set_objective_rejects_non_integer_indices(index: float, multi_source: bool) -> None:
+    model = _model(1)
     frame = pl.DataFrame({"variable": [index]})
     valid = pl.DataFrame({"idx": pl.Series([0], dtype=pl.UInt32)})
 
@@ -27,27 +31,6 @@ def test_set_objective_rejects_non_integer_indices(
             polarobi.set_objective(cast(gp.Model, model), frame, var="variable")
 
     model.setObjective.assert_not_called()
-
-
-@pytest.mark.parametrize("multi_source", [False, True])
-def test_set_objective_accepts_integer_valued_float_indices(
-    monkeypatch: pytest.MonkeyPatch, multi_source: bool
-) -> None:
-    variable = object()
-    model = Mock(_internal_vars=[variable], _has_pending_deletions=Mock(return_value=False))
-    objective = Mock()
-    monkeypatch.setattr(gp, "LinExpr", Mock(return_value=objective))
-    frame = pl.DataFrame({"variable": [0.0]})
-    valid = pl.DataFrame({"idx": pl.Series([0], dtype=pl.UInt32)})
-
-    if multi_source:
-        polarobi.set_objective(cast(gp.Model, model), [valid, (frame, 1.0, "variable")])
-        objective.addTerms.assert_called_once_with([1.0, 1.0], [variable, variable])
-    else:
-        polarobi.set_objective(cast(gp.Model, model), frame, var="variable")
-        objective.addTerms.assert_called_once_with([1.0], [variable])
-
-    model.setObjective.assert_called_once_with(objective, gp.GRB.MAXIMIZE)
 
 
 @pytest.mark.parametrize(
@@ -64,13 +47,10 @@ def test_set_objective_accepts_integer_valued_float_indices(
     ],
 )
 @pytest.mark.parametrize("source_order", ["single", "first", "last"])
-def test_set_objective_rejects_source_dtypes_before_concat(
-    monkeypatch: pytest.MonkeyPatch, indices: pl.Series, source_order: str
+def test_set_objective_rejects_source_dtypes_before_coercion(
+    indices: pl.Series, source_order: str
 ) -> None:
-    model = Mock(
-        _internal_vars=[object(), object()], _has_pending_deletions=Mock(return_value=False)
-    )
-    monkeypatch.setattr(gp, "LinExpr", Mock())
+    model = _model(2)
     frame = indices.rename("variable").to_frame()
     valid = pl.DataFrame({"idx": pl.Series([0], dtype=pl.UInt32)})
 
@@ -82,8 +62,6 @@ def test_set_objective_rejects_source_dtypes_before_concat(
         else:
             polarobi.set_objective(cast(gp.Model, model), [valid, (frame, 1.0, "variable")])
 
-    model.setObjective.assert_not_called()
-
 
 @pytest.mark.parametrize(
     "dtype",
@@ -92,6 +70,7 @@ def test_set_objective_rejects_source_dtypes_before_concat(
         pl.Int16,
         pl.Int32,
         pl.Int64,
+        pl.Int128,
         pl.UInt8,
         pl.UInt16,
         pl.UInt32,
@@ -102,31 +81,29 @@ def test_set_objective_rejects_source_dtypes_before_concat(
 )
 @pytest.mark.parametrize("nvars", [300, 70_000])
 @pytest.mark.parametrize("multi_source", [False, True])
-def test_set_objective_bounds_do_not_overflow_index_dtype(
-    monkeypatch: pytest.MonkeyPatch, dtype: type[pl.DataType], nvars: int, multi_source: bool
+def test_native_bounds_do_not_overflow_index_dtype(
+    dtype: type[pl.DataType], nvars: int, multi_source: bool
 ) -> None:
-    variable = object()
-    model = Mock(_internal_vars=[variable] * nvars, _has_pending_deletions=Mock(return_value=False))
-    objective = Mock()
-    monkeypatch.setattr(gp, "LinExpr", Mock(return_value=objective))
+    model = _model(nvars)
     frame = pl.DataFrame({"idx": pl.Series([0], dtype=dtype)})
+    # The deliberately invalid capsule is reached only after Rust accepts all Arrow inputs.
+    with pytest.raises(ValueError, match="PyCapsule"):
+        polarobi.set_objective(cast(gp.Model, model), [frame] if multi_source else frame)
 
-    polarobi.set_objective(cast(gp.Model, model), [frame] if multi_source else frame)
 
-    objective.addTerms.assert_called_once_with([1.0], [variable])
-    model.setObjective.assert_called_once_with(objective, gp.GRB.MAXIMIZE)
+@pytest.mark.parametrize("multi_source", [False, True])
+def test_native_accepts_integer_valued_float_indices(multi_source: bool) -> None:
+    model = _model(1)
+    frame = pl.DataFrame({"idx": [0.0]})
+    with pytest.raises(ValueError, match="PyCapsule"):
+        polarobi.set_objective(cast(gp.Model, model), [frame] if multi_source else frame)
 
 
 @pytest.mark.parametrize("source_order", ["single", "wrapped", "first", "last"])
 def test_set_objective_evaluates_coefficients_on_original_source(
-    monkeypatch: pytest.MonkeyPatch, source_order: str
+    native_call: Mock, source_order: str
 ) -> None:
-    variable = object()
-    model = Mock(
-        _internal_vars=[variable] * 50_001, _has_pending_deletions=Mock(return_value=False)
-    )
-    objective = Mock()
-    monkeypatch.setattr(gp, "LinExpr", Mock(return_value=objective))
+    model = _model(50_001)
     frame = pl.DataFrame({"variable": pl.Series([50_000], dtype=pl.Int64)})
     coef = pl.col("variable") ** 2
     valid = pl.DataFrame({"idx": pl.Series([0], dtype=pl.UInt32)})
@@ -144,18 +121,17 @@ def test_set_objective_evaluates_coefficients_on_original_source(
         polarobi.set_objective(cast(gp.Model, model), [valid, (frame, coef, "variable")])
         expected = [1.0, 2_500_000_000.0]
 
-    objective.addTerms.assert_called_once_with(expected, [variable] * len(expected))
-    model.setObjective.assert_called_once_with(objective, gp.GRB.MAXIMIZE)
+    native_call.assert_called_once()
+    sources: list[tuple[pl.Series, pl.Series]] = native_call.call_args.args[1]
+    assert [value for _, coefficients in sources for value in coefficients] == expected
+    assert sources[0 if source_order != "last" else 1][0].dtype == pl.Int64
+    assert native_call.call_args.args[2:] == (50_001, gp.GRB.MAXIMIZE)
+    model.setObjective.assert_not_called()
 
 
 @pytest.mark.parametrize("source_order", ["single", "wrapped", "first", "last", "all_empty"])
-def test_set_objective_skips_empty_null_index_sources(
-    monkeypatch: pytest.MonkeyPatch, source_order: str
-) -> None:
-    variable = object()
-    model = Mock(_internal_vars=[variable], _has_pending_deletions=Mock(return_value=False))
-    objective = Mock()
-    monkeypatch.setattr(gp, "LinExpr", Mock(return_value=objective))
+def test_set_objective_skips_empty_null_index_sources(native_call: Mock, source_order: str) -> None:
+    model = _model(1)
     empty = pl.DataFrame(schema={"idx": pl.Null})
     valid = pl.DataFrame({"idx": pl.Series([0], dtype=pl.UInt32)})
 
@@ -170,24 +146,57 @@ def test_set_objective_skips_empty_null_index_sources(
     else:
         polarobi.set_objective(cast(gp.Model, model), [empty, empty])
 
-    if source_order in ("first", "last"):
-        objective.addTerms.assert_called_once_with([1.0], [variable])
-    else:
-        objective.addTerms.assert_not_called()
-    model.setObjective.assert_called_once_with(objective, gp.GRB.MAXIMIZE)
+    native_call.assert_called_once()
+    sources: list[tuple[pl.Series, pl.Series]] = native_call.call_args.args[1]
+    assert len(sources) == (1 if source_order in ("first", "last") else 0)
+    assert native_call.call_args.args[2:] == (1, gp.GRB.MAXIMIZE)
 
 
-@pytest.mark.parametrize("multi_source", [False, True])
-def test_set_objective_validates_once_per_non_empty_source(
-    monkeypatch: pytest.MonkeyPatch, multi_source: bool
-) -> None:
-    variable = object()
-    model = Mock(_internal_vars=[variable], _has_pending_deletions=Mock(return_value=False))
-    monkeypatch.setattr(gp, "LinExpr", Mock())
-    validate = Mock(return_value=pl.Series([0], dtype=pl.UInt32))
-    monkeypatch.setattr(_api, "_objective_indices", validate)
-    frame = pl.DataFrame({"idx": pl.Series([0], dtype=pl.UInt32)})
+def test_set_objective_uses_one_native_call_and_no_handles(native_call: Mock) -> None:
+    model = _model(1)
+    frame = pl.DataFrame({"idx": [0]})
+    polarobi.set_objective(
+        cast(gp.Model, model), [frame, frame.head(0), (frame, -2.0)], sense="min"
+    )
+    native_call.assert_called_once()
+    assert len(native_call.call_args.args[1]) == 2
+    assert native_call.call_args.args[3] == gp.GRB.MINIMIZE
+    model.setObjective.assert_not_called()
 
-    polarobi.set_objective(cast(gp.Model, model), [frame, frame.head(0)] if multi_source else frame)
 
-    validate.assert_called_once()
+@pytest.mark.parametrize("value", [None, float("nan"), float("inf"), float("-inf")])
+def test_native_rejects_invalid_coefficients_before_model_access(value: float | None) -> None:
+    model = _model(1)
+    frame = pl.DataFrame({"idx": [0], "coef": pl.Series([value], dtype=pl.Float64)})
+    with pytest.raises(ValueError, match="objective coefficients"):
+        polarobi.set_objective(cast(gp.Model, model), frame, coef="coef")
+
+
+def test_native_rejects_nonfinite_repeat_sum_before_model_access() -> None:
+    model = _model(1)
+    frame = pl.DataFrame({"idx": [0, 0]})
+    with pytest.raises(ValueError, match="objective coefficients"):
+        polarobi.set_objective(cast(gp.Model, model), frame, coef=1.7e308)
+
+
+@pytest.mark.parametrize(
+    "indices",
+    [
+        pl.Series([-1], dtype=pl.Int8),
+        pl.Series([2], dtype=pl.UInt8),
+        pl.Series([2**64 - 1], dtype=pl.UInt64),
+        pl.Series([2**127 - 1], dtype=pl.Int128),
+    ],
+)
+def test_native_rejects_integer_bounds_without_truncation(indices: pl.Series) -> None:
+    model = _model(2)
+    with pytest.raises(ValueError, match="objective variable indices"):
+        polarobi.set_objective(cast(gp.Model, model), indices.rename("idx").to_frame())
+
+
+def _model(nvars: int) -> Mock:
+    return Mock(
+        _cmodel=object(),
+        _internal_vars=[None] * nvars,
+        _has_pending_deletions=Mock(return_value=False),
+    )

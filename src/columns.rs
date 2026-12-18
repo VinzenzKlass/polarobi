@@ -8,7 +8,10 @@ use std::ffi::{c_char, c_int};
 use std::marker::PhantomData;
 
 use arrow_array::cast::AsArray;
-use arrow_array::types::{Float64Type, Int32Type, UInt8Type, UInt32Type};
+use arrow_array::types::{
+    Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type,
+    UInt32Type, UInt64Type,
+};
 use arrow_array::{Array, ArrayRef, ArrowPrimitiveType, OffsetSizeTrait};
 use arrow_schema::DataType;
 use pyo3::exceptions::{PyTypeError, PyValueError};
@@ -131,6 +134,70 @@ pub fn indices_of<'a>(
             Ok(values::<UInt32Type, c_int>(chunks, |x| x as c_int))
         }
         dt => Err(type_error(name, dt, "Int32 or UInt32")),
+    }
+}
+
+/// Objective indices are checked in their original Arrow dtype, before coercion can hide
+/// Boolean/temporal inputs or truncate fractional floats. Standard Int32/UInt32 inputs borrow
+/// their single chunk; other numeric layouts are converted once in Rust.
+pub fn objective_indices<'a>(col: &'a PyChunkedArray, n_vars: usize) -> PyResult<Cow<'a, [c_int]>> {
+    objective_indices_of(dtype(col), col.chunks(), n_vars)
+}
+
+fn objective_indices_of<'a>(
+    dtype: &DataType,
+    chunks: &'a [ArrayRef],
+    n_vars: usize,
+) -> PyResult<Cow<'a, [c_int]>> {
+    let bad =
+        || PyValueError::new_err("objective variable indices must refer to variables in the model");
+    let chunks = checked("objective variable indices", chunks, None)?;
+    let convert = |value: i128| {
+        let index = c_int::try_from(value).map_err(|_| bad())?;
+        if index < 0 || usize::try_from(index).map_err(|_| bad())? >= n_vars {
+            return Err(bad());
+        }
+        Ok(index)
+    };
+    let float = |value: f64| {
+        if !value.is_finite()
+            || value.fract() != 0.0
+            || value < 0.0
+            || value > f64::from(c_int::MAX)
+        {
+            return Err(bad());
+        }
+        // The finite, whole-number value fits a C int, so this cast is exact.
+        convert(i128::from(value as c_int))
+    };
+    macro_rules! converted {
+        ($ty:ty, $convert:expr) => {{
+            let mut out = Vec::with_capacity(chunks.iter().map(|c| c.len()).sum());
+            for chunk in chunks {
+                for &value in chunk.as_primitive::<$ty>().values() {
+                    out.push($convert(value)?);
+                }
+            }
+            Ok(Cow::Owned(out))
+        }};
+    }
+    match dtype {
+        DataType::Int32 | DataType::UInt32 => {
+            let indices = indices_of("objective variable indices", dtype, chunks, None)?;
+            for &index in &*indices {
+                convert(i128::from(index))?;
+            }
+            Ok(indices)
+        }
+        DataType::Int8 => converted!(Int8Type, |v| convert(i128::from(v))),
+        DataType::Int16 => converted!(Int16Type, |v| convert(i128::from(v))),
+        DataType::Int64 => converted!(Int64Type, |v| convert(i128::from(v))),
+        DataType::UInt8 => converted!(UInt8Type, |v| convert(i128::from(v))),
+        DataType::UInt16 => converted!(UInt16Type, |v| convert(i128::from(v))),
+        DataType::UInt64 => converted!(UInt64Type, |v| convert(i128::from(v))),
+        DataType::Float32 => converted!(Float32Type, |v| float(f64::from(v))),
+        DataType::Float64 => converted!(Float64Type, float),
+        _ => Err(bad()),
     }
 }
 
@@ -353,6 +420,68 @@ mod tests {
             .into_iter()
             .map(|c| Arc::new(c) as ArrayRef)
             .collect()
+    }
+
+    #[test]
+    fn objective_accepts_narrow_indices_against_wide_models() {
+        let chunks = arrays([UInt8Array::from(vec![0, 255])]);
+        assert_eq!(
+            &*objective_indices_of(&DataType::UInt8, &chunks, 300).unwrap(),
+            &[0, 255]
+        );
+        let chunks = arrays([arrow_array::UInt16Array::from(vec![0, 65_535])]);
+        assert_eq!(
+            &*objective_indices_of(&DataType::UInt16, &chunks, 70_000).unwrap(),
+            &[0, 65_535]
+        );
+        let chunks = arrays([Int64Array::from(vec![0, 50_000])]);
+        assert_eq!(
+            &*objective_indices_of(&DataType::Int64, &chunks, 50_001).unwrap(),
+            &[0, 50_000]
+        );
+    }
+
+    #[test]
+    fn objective_borrows_standard_indices_and_handles_chunks_and_slices() {
+        let chunks = arrays([UInt32Array::from(vec![0, 2])]);
+        let indices = objective_indices_of(&DataType::UInt32, &chunks, 3).unwrap();
+        assert!(matches!(indices, Cow::Borrowed(_)));
+        let chunks = arrays([Int32Array::from(vec![1, 0, 2]).slice(1, 2)]);
+        assert_eq!(
+            &*objective_indices_of(&DataType::Int32, &chunks, 3).unwrap(),
+            &[0, 2]
+        );
+        let chunks = arrays([Float64Array::from(vec![0.0]), Float64Array::from(vec![2.0])]);
+        assert_eq!(
+            &*objective_indices_of(&DataType::Float64, &chunks, 3).unwrap(),
+            &[0, 2]
+        );
+    }
+
+    #[test]
+    fn objective_rejects_fractional_nonfinite_and_out_of_range_indices() {
+        for bad in [-0.5, 0.9, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 3.0] {
+            let chunks = arrays([Float64Array::from(vec![0.0, bad])]);
+            assert!(objective_indices_of(&DataType::Float64, &chunks, 3).is_err());
+        }
+        let chunks = arrays([arrow_array::UInt64Array::from(vec![u64::MAX])]);
+        assert!(objective_indices_of(&DataType::UInt64, &chunks, 3).is_err());
+        let chunks = arrays([UInt32Array::from(vec![u32::MAX])]);
+        assert!(objective_indices_of(&DataType::UInt32, &chunks, 3).is_err());
+        let chunks = arrays([Int32Array::from(vec![-1])]);
+        assert!(objective_indices_of(&DataType::Int32, &chunks, 3).is_err());
+        let chunks = arrays([Int32Array::from(vec![0])]);
+        assert!(objective_indices_of(&DataType::Int32, &chunks, 0).is_err());
+    }
+
+    #[test]
+    fn objective_rejects_original_nonnumeric_dtypes_and_nulls() {
+        let chunks = arrays([arrow_array::BooleanArray::from(vec![false])]);
+        assert!(objective_indices_of(&DataType::Boolean, &chunks, 3).is_err());
+        let chunks = arrays([arrow_array::Date32Array::from(vec![0])]);
+        assert!(objective_indices_of(&DataType::Date32, &chunks, 3).is_err());
+        let chunks = arrays([Int32Array::from(vec![Some(0), None])]);
+        assert!(objective_indices_of(&DataType::Int32, &chunks, 3).is_err());
     }
 
     #[test]

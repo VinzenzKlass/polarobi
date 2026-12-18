@@ -153,6 +153,9 @@ variables omitted from the terms get zero coefficients, and previous constant an
 are removed. Zero-row sources are skipped; if all supplied sources are empty, the objective is cleared.
 Non-empty sources require non-null integer indices or finite, integer-valued floating-point indices
 within the model's variable range; invalid indices raise `ValueError`.
+Prepared Arrow columns go to Rust for validation, repeat summation and objective replacement through
+Gurobi's C API, without Python variable handles or `LinExpr` objects. Null/non-finite coefficients
+and non-finite sums raise `ValueError` before changing the model.
 
 For objectives built with `obj=` in `add_vars`, set `model.ModelSense = gp.GRB.MAXIMIZE` as usual if
 needed. Use `model.setObjective` for quadratic objectives or gurobipy expressions, and gurobipy for

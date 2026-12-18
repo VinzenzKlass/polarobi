@@ -1,5 +1,5 @@
 from collections.abc import Sequence
-from typing import Any, Literal, cast
+from typing import Any, Literal
 
 import gurobipy as gp
 import polars as pl
@@ -252,6 +252,9 @@ def set_objective(
     including pending additions after syncing pending deletions. Boolean, string, temporal,
     decimal and nested index dtypes are rejected. Each source's indices are checked before casting;
     coefficients are evaluated against the original source without changing its column dtypes.
+    Arrow columns go directly to Rust, which validates indices, sums repeated coefficients and
+    replaces the objective through Gurobi's C API without Python variable handles or linear
+    expressions.
 
     :param model: The Gurobi model whose objective to replace.
     :param terms: Objective terms as one DataFrame or multiple term sources.
@@ -259,49 +262,33 @@ def set_objective(
     :param var: Column name for variable indices when `terms` is a single DataFrame.
     :param coef: Coefficient for each term when `terms` is a single DataFrame.
     :raises ValueError: Invalid sense, empty source sequence, invalid variable indices or a
-        coefficient Series whose length differs from the source's row count.
+        coefficient Series whose length differs from the source's row count. Null/non-finite
+        coefficients and non-finite sums are also rejected before changing the model.
     """
     if sense not in ("max", "min"):
         raise ValueError('sense must be "max" or "min"')
     _sync(model)
-    nvars = len(model._internal_vars)
     sources: Sequence[Source] = ((terms, coef, var),) if isinstance(terms, pl.DataFrame) else terms
     if not sources:
         raise ValueError("terms must contain at least one source")
-    objective = gp.LinExpr()
-    coefficients: list[float] = []
-    variables: list[Any] = []
+    columns: list[tuple[pl.Series, pl.Series]] = []
     for i, source in enumerate(sources):
         frame, source_coef, source_var = _unpack_source(source, i)
         if not frame.height:
             continue
-        # Evaluate coefficients before normalizing indices, preserving the source's arithmetic.
-        source_coefficients = _column(frame, source_coef, pl.Float64)
-        indices = _objective_indices(frame.get_column(source_var), nvars)
-        coefficients.extend(source_coefficients.to_list())
-        variables.extend(handles(model, indices, kind="var"))
-    if coefficients:
-        objective.addTerms(coefficients, variables)
-    model.setObjective(objective, gp.GRB.MAXIMIZE if sense == "max" else gp.GRB.MINIMIZE)
-
-
-def _objective_indices(index: pl.Series, nvars: int) -> pl.Series:
-    # Validate before casting: Polars truncates fractional floats when casting to integers.
-    # Scalar bounds avoid casting the model's variable count to a narrow index dtype.
-    if (
-        index.null_count()
-        or not (index.dtype.is_integer() or index.dtype.is_float())
-        or (
-            index.dtype.is_float()
-            and (not index.is_finite().all() or (index != index.floor()).any())
-        )
-        or (
-            not index.is_empty()
-            and (cast(int | float, index.min()) < 0 or cast(int | float, index.max()) >= nvars)
-        )
-    ):
-        raise ValueError("objective variable indices must refer to variables in the model")
-    return _indices(index)
+        # Keep original index dtypes for Rust validation and original arithmetic for coefficients.
+        indices = frame.get_column(source_var)
+        # Polars' Null Arrow export is invalid, and Int128 exports as Decimal128. Preserve nulls;
+        # oversized Int128 values become nulls, which native validation rejects.
+        if indices.dtype == pl.Null or indices.dtype == pl.Int128:
+            indices = indices.cast(pl.Int64, strict=False)
+        columns.append((indices, _column(frame, source_coef, pl.Float64)))
+    _native.set_objective(
+        model._cmodel,
+        columns,
+        len(model._internal_vars),
+        gp.GRB.MAXIMIZE if sense == "max" else gp.GRB.MINIMIZE,
+    )
 
 
 def _add_constr_over_all(

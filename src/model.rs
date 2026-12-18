@@ -1,6 +1,6 @@
 //! Bulk calls into a gurobipy-owned `GRBmodel*`. Given gurobipy's handle list and class, each call
-//! also registers the handles of what it adds, created while Gurobi works; the Python layer keeps
-//! the rest of gurobipy's bookkeeping.
+//! that adds elements also registers their handles, created while Gurobi works; the Python layer
+//! keeps the rest of gurobipy's bookkeeping. Objective and attribute updates need no new handles.
 
 use std::borrow::Cow;
 use std::ffi::{CString, c_char, c_int};
@@ -411,9 +411,124 @@ pub fn set_attr(
     api.check(py, model, rc)
 }
 
+/// Replace the entire objective from original-source Arrow index/coefficient columns.
+/// All inputs are validated and repeated terms summed before touching the model. No Python
+/// variable handles or per-term Python objects are created.
+#[pyfunction]
+pub fn set_objective(
+    cmodel: &Bound<'_, PyAny>,
+    sources: Vec<(PyChunkedArray, PyChunkedArray)>,
+    n_vars: usize,
+    sense: c_int,
+) -> PyResult<()> {
+    if !matches!(sense, -1 | 1) {
+        return Err(PyValueError::new_err("objective sense must be -1 or 1"));
+    }
+    let count = c_int_len("variables", n_vars)?;
+    let mut objective = vec![0.0; n_vars];
+    for (indices, coefficients) in &sources {
+        let indices = columns::objective_indices(indices, n_vars)?;
+        let coefficients =
+            columns::f64s("objective coefficients", coefficients, Some(indices.len()))?;
+        add_objective_terms(&mut objective, &indices, &coefficients)?;
+    }
+    let (api, model, py) = (api()?, model_ptr(cmodel)?, cmodel.py());
+    // SAFETY: `model` belongs to the live capsule, and the dense buffer and C string remain
+    // alive throughout the call. Its length covers all variables, including pending additions.
+    let rc = unsafe { (api.setdblattrarray)(model, c"Obj".as_ptr(), 0, count, objective.as_ptr()) };
+    api.check(py, model, rc)?;
+    // SAFETY: the live model pointer is unchanged and GRBdelq takes no other buffers. It removes
+    // the quadratic objective only, not quadratic constraints, and does not shift variable indices.
+    let rc = unsafe { (api.delq)(model) };
+    api.check(py, model, rc)?;
+    // SAFETY: the live model pointer and static NUL-terminated attribute name are valid.
+    let rc = unsafe { (api.setdblattr)(model, c"ObjCon".as_ptr(), 0.0) };
+    api.check(py, model, rc)?;
+    // SAFETY: as above; the objective sense was checked to be one of Gurobi's two valid codes.
+    let rc = unsafe { (api.setintattr)(model, c"ModelSense".as_ptr(), sense) };
+    api.check(py, model, rc)
+}
+
+fn add_objective_terms(
+    objective: &mut [f64],
+    indices: &[c_int],
+    coefficients: &[f64],
+) -> PyResult<()> {
+    if indices.len() != coefficients.len() {
+        return Err(PyValueError::new_err(
+            "objective indices and coefficients must have equal lengths",
+        ));
+    }
+    for (&index, &coefficient) in indices.iter().zip(coefficients) {
+        let slot = usize::try_from(index)
+            .ok()
+            .and_then(|i| objective.get_mut(i));
+        let Some(slot) = slot else {
+            return Err(PyValueError::new_err(
+                "objective variable indices must refer to variables in the model",
+            ));
+        };
+        if !coefficient.is_finite() || !(*slot + coefficient).is_finite() {
+            return Err(PyValueError::new_err(
+                "objective coefficients and their sums must be finite",
+            ));
+        }
+        *slot += coefficient;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn objective_sums_sources_and_repeats_with_zero_omitted_coefficients() {
+        let mut objective = vec![0.0; 7];
+        add_objective_terms(&mut objective, &[4, 1, 4], &[2.0, 5.0, -1.0]).unwrap();
+        add_objective_terms(&mut objective, &[1, 3], &[-2.0, 0.0]).unwrap();
+        assert_eq!(objective, [0.0, 3.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        let mut replacement = vec![0.0; 7];
+        add_objective_terms(&mut replacement, &[6], &[8.0]).unwrap();
+        assert_eq!(replacement, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 8.0]);
+    }
+
+    #[test]
+    fn objective_sums_left_to_right_across_sources() {
+        let (a, b, c) = (
+            -999999999.0 * 3.0,
+            -183862175.19652724 * 3.0,
+            627515632.0 * 3.0,
+        );
+        assert_ne!((a + b) + c, a + (b + c));
+        let mut objective = [0.0; 2];
+        add_objective_terms(&mut objective, &[1, 0, 1], &[a, 7.0, b]).unwrap();
+        add_objective_terms(&mut objective, &[1], &[c]).unwrap();
+        assert_eq!(objective, [7.0, (a + b) + c]);
+    }
+
+    #[test]
+    fn objective_preserves_large_coefficients_and_clears_with_no_terms() {
+        let mut objective = vec![0.0; 50_001];
+        add_objective_terms(&mut objective, &[50_000], &[2_500_000_000.0]).unwrap();
+        assert_eq!(objective[50_000], 2_500_000_000.0);
+        assert!(objective[..50_000].iter().all(|&v| v == 0.0));
+        let mut empty = [0.0; 3];
+        add_objective_terms(&mut empty, &[], &[]).unwrap();
+        assert_eq!(empty, [0.0; 3]);
+    }
+
+    #[test]
+    fn objective_rejects_invalid_lengths_indices_and_nonfinite_sums() {
+        assert!(add_objective_terms(&mut [0.0], &[0], &[]).is_err());
+        for index in [-1, 1, c_int::MAX] {
+            assert!(add_objective_terms(&mut [0.0], &[index], &[1.0]).is_err());
+        }
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(add_objective_terms(&mut [0.0], &[0], &[value]).is_err());
+        }
+        assert!(add_objective_terms(&mut [f64::MAX], &[0], &[f64::MAX]).is_err());
+    }
 
     #[test]
     fn validate_accepts_and_measures() {
