@@ -377,6 +377,23 @@ mod tests {
     }
 
     #[test]
+    fn numeric_views_match_across_chunk_boundaries() {
+        let indices = arrays([UInt32Array::from(vec![0, 1, c_int::MAX as u32])]);
+        let chars = arrays([UInt8Array::from(vec![0, 128, 255])]);
+        for split in 0..=3 {
+            let parts = |a: &ArrayRef| [a.slice(0, split), a.slice(split, 3 - split)];
+            assert_eq!(
+                indices_of("i", &DataType::UInt32, &indices, None).unwrap(),
+                indices_of("i", &DataType::UInt32, &parts(&indices[0]), None).unwrap()
+            );
+            assert_eq!(
+                chars_of("c", &DataType::UInt8, &chars, None).unwrap(),
+                chars_of("c", &DataType::UInt8, &parts(&chars[0]), None).unwrap()
+            );
+        }
+    }
+
+    #[test]
     fn chunks_are_concatenated() {
         let chunks = arrays([
             UInt32Array::from(vec![1, 2]),

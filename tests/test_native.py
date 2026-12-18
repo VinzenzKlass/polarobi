@@ -65,6 +65,16 @@ def test_index_range(model: gp.Model) -> None:
     assert model.NumConstrs == 0
 
 
+@pytest.mark.parametrize("bad", (2**31, 2**32 - 1))
+def test_unsigned_index_overflow(model: gp.Model, bad: int) -> None:
+    vars_ = pl.Series([[0], [bad]], dtype=pl.List(pl.UInt32))
+    for indices in (vars_, pl.concat((vars_.head(1), vars_.tail(1)), rechunk=False)):
+        with pytest.raises(ValueError, match="^column 'vars' exceeds the Gurobi index range$"):
+            _add(model, indices, pl.Series([[1.0], [2.0]]))
+    model.update()
+    assert model.NumConstrs == 0
+
+
 def test_malformed_lists(model: gp.Model) -> None:
     vars_ = pl.Series([[0], [1, 2]], dtype=pl.List(pl.UInt32))
     with pytest.raises(ValueError, match="same lengths"):

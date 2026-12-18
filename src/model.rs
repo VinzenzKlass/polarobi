@@ -667,6 +667,38 @@ mod tests {
     }
 
     #[test]
+    fn merge_strategies_match_at_scan_boundary() {
+        // The same rows use dense tables at small widths and scans or hashing at large widths.
+        let mut state = 42_u32;
+        for len in [63, 64, 65, 128] {
+            for _ in 0..100 {
+                let mut ind: Vec<c_int> = (0..128).collect();
+                let mut val = vec![1.0; ind.len()];
+                let mut beg = vec![0, 64, 128];
+                for _ in 0..3 {
+                    beg.push(ind.len());
+                    // Left-to-right summation yields 1; regrouping can yield 0.
+                    ind.extend([0, 0, 0]);
+                    val.extend([1e20, -1e20, 1.0]);
+                    for _ in 3..len {
+                        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                        ind.push(1 + (state >> 26) as c_int);
+                        val.push(f64::from(state % 17) - 8.0);
+                    }
+                }
+                let expected = reference(&beg, &ind, &val);
+                assert_eq!(expected.coefficients[128], 1.0);
+                for width in [128, 1 << 20] {
+                    assert_eq!(
+                        merge_repeats(&beg, &ind, &val, width).as_ref(),
+                        Some(&expected)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn merge_matches_reference() {
         // A fixed-seed generator, so failures reproduce without a property-testing dependency.
         let mut state = 0x9e37_79b9_7f4a_7c15_u64;
