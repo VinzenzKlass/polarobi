@@ -36,25 +36,17 @@ class GroupedExpr:
         `GurobiFrame.add_constrs`; grouping keys, coefficients and variable indices are fixed
         when the expression is created. Each call adds a new constraint family.
         """
-        by = self._by
-        if not by:
-            if rows is not None:
-                raise ValueError("rows need key columns: pass `by`")
-            by = (_all,)
-            name = pl.lit(name) if isinstance(name, str) else name
-        added = add_grouped_constrs(
+        return add_grouped_constrs(
             model,
             self._grouped,
             rows,
-            by=by,
+            by=self._by,
             sense=sense,
             rhs=rhs,
             name=name,
             drop_empty=drop_empty,
             idx=idx,
         )
-        # A requested index with the synthetic key's name replaces that key and must be kept.
-        return added if self._by or idx == _all else added.drop(_all)
 
 
 def sum(
@@ -74,6 +66,3 @@ def sum(
     keys = (by,) if isinstance(by, str) else tuple(by)
     grouped = prepare_constr_terms(term_sources, by=keys, coef=coef, var=var)
     return GroupedExpr(grouped, keys)
-
-
-_all = "__polarobi_all"
