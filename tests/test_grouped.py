@@ -318,6 +318,51 @@ def test_native_cache_defers_unmatched_errors(
         expr._cache.export(pl.Series([2], dtype=pl.UInt32), 1)
 
 
+def test_inferred_selectors_see_only_keys_without_solver(monkeypatch: pytest.MonkeyPatch) -> None:
+    model = Mock(spec=gp.Model)
+    model._has_pending_deletions.return_value = False
+    model._cmodel = object()
+    model._internal_vars = [None] * 2
+    model._constrs = []
+    native = Mock()
+    monkeypatch.setattr(_native, "add_constrs", native)
+    monkeypatch.setattr(_native, "add_cached_constrs", _cached_call)
+    monkeypatch.setattr(_handles, "target", Mock(return_value={}))
+    monkeypatch.setattr(_handles, "added", Mock())
+    terms = pl.DataFrame({"key": [20, 10], "idx": [0, 1]})
+    expr = grb(terms).sum(by="key")
+    expr.add_constrs(
+        cast(gp.Model, model),
+        sense=pl.when(pl.first() == 20).then(pl.lit("<")).otherwise(pl.lit(">")),
+        rhs=pl.first(),
+        name=pl.first().cast(pl.String),
+    )
+    assert native.call_args.args[4].to_list() == [20.0, 10.0]
+    assert native.call_args.kwargs["names"].to_list() == ["20\0", "10\0"]
+    assert native.call_args.args[3].to_list() == [ord("<"), ord(">")]
+    assert native.call_args.args[1].to_list() == [[0], [1]]
+
+
+def test_explicit_cache_index_collision_is_rejected_before_mutation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = Mock(spec=gp.Model)
+    model._has_pending_deletions.return_value = True
+    model._cmodel = object()
+    model._internal_vars = [None] * 2
+    model._constrs = []
+    native = Mock()
+    monkeypatch.setattr(_native, "add_cached_constrs", native)
+    terms = pl.DataFrame({"key": [20, 10], "idx": [0, 1]})
+    expr = grb(terms).sum(by="key")
+    rows = pl.DataFrame({"key": [20, 10], "__polarobi_rowgroup": [1, 0]})
+    with pytest.raises(ValueError, match="reserved cache index"):
+        expr.add_constrs(cast(gp.Model, model), rows, sense="<=")
+    native.assert_not_called()
+    model._has_pending_deletions.assert_not_called()
+    model.update.assert_not_called()
+
+
 def _cached_lists(
     cache: _native.GroupedTerms, groups: pl.Series, n_vars: int
 ) -> tuple[pl.Series, pl.Series]:
@@ -335,8 +380,9 @@ def _cached_lists(
 
 
 def _cached_frame(expr: polarobi.GroupedExpr) -> pl.DataFrame:
-    indices, coefs = _cached_lists(expr._cache, expr._grouped["__polarobi_rowgroup"], 2**31 - 1)
-    return expr._grouped.drop("__polarobi_rowgroup").with_columns(indices, coefs)
+    groups = pl.int_range(expr._grouped.height, dtype=pl.UInt32, eager=True)
+    indices, coefs = _cached_lists(expr._cache, groups, 2**31 - 1)
+    return expr._grouped.with_columns(indices, coefs)
 
 
 def _cached_call(

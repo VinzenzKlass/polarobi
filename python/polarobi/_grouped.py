@@ -76,7 +76,7 @@ def sum(
     keys = (by,) if isinstance(by, str) else tuple(by)
     grouped = group_sum(term_sources, keys, coef, var)
     cache = _native.prepare_sum(grouped["__polarobi_rowvars"], grouped["__polarobi_rowcoefs"])
-    grouped = grouped.select(*(keys or (_all,))).with_row_index("__polarobi_rowgroup")
+    grouped = grouped.select(*(keys or (_all,)))
     return GroupedExpr(grouped, keys, cache)
 
 
