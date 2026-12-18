@@ -331,8 +331,10 @@ def test_inferred_selectors_see_only_keys_without_solver(monkeypatch: pytest.Mon
     assert native.call_args.args[1].to_list() == [[0], [1]]
 
 
-def test_explicit_cache_index_collision_is_rejected_before_mutation(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize("column", ["vars", "coefs", "name", "sense", "rhs"])
+def test_explicit_internal_columns_are_rejected_before_mutation(
+    monkeypatch: pytest.MonkeyPatch, cached: bool, column: str
 ) -> None:
     model = Mock(spec=gp.Model)
     model._has_pending_deletions.return_value = True
@@ -343,9 +345,40 @@ def test_explicit_cache_index_collision_is_rejected_before_mutation(
     monkeypatch.setattr(_native, "add_constrs", native)
     terms = pl.DataFrame({"key": [20, 10], "idx": [0, 1]})
     expr = grb(terms).sum(by="key")
-    rows = pl.DataFrame({"key": [20, 10], "__polarobi_rowgroup": [1, 0]})
-    with pytest.raises(ValueError, match="reserved cache index"):
-        expr.add_constrs(cast(gp.Model, model), rows, sense="<=")
+    values = [[1], [0]] if column in ("vars", "coefs") else ["hijacked\0", "other\0"]
+    rows = pl.DataFrame({"key": [20, 10]}).with_columns(
+        pl.Series("__polarobi_row" + column, values)
+    )
+    with pytest.raises(ValueError, match="reserved constraint column"):
+        if cached:
+            expr.add_constrs(cast(gp.Model, model), rows, sense="<=", name=None)
+        else:
+            grb(terms).add_constrs(cast(gp.Model, model), rows, by="key", sense="<=", name=None)
     native.assert_not_called()
     model._has_pending_deletions.assert_not_called()
     model.update.assert_not_called()
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_obsolete_group_column_is_preserved_without_solver(
+    monkeypatch: pytest.MonkeyPatch, cached: bool
+) -> None:
+    model = Mock(spec=gp.Model)
+    model._has_pending_deletions.return_value = False
+    model._cmodel = object()
+    model._internal_vars = [None] * 2
+    model._constrs = []
+    native = Mock()
+    monkeypatch.setattr(_native, "add_constrs", native)
+    monkeypatch.setattr(_handles, "target", Mock(return_value={}))
+    monkeypatch.setattr(_handles, "added", Mock())
+    terms = pl.DataFrame({"key": [20, 10], "idx": [0, 1]})
+    rows = pl.DataFrame({"key": [20, 10], "__polarobi_rowgroup": [1, 0]})
+    if cached:
+        added = grb(terms).sum(by="key").add_constrs(cast(gp.Model, model), rows, sense="<=")
+    else:
+        added = grb(terms).add_constrs(cast(gp.Model, model), rows, by="key", sense="<=")
+    assert added.columns == ["key", "__polarobi_rowgroup", "idx"]
+    assert added["__polarobi_rowgroup"].to_list() == [1, 0]
+    assert native.call_args.args[1].to_list() == [[0], [1]]
+    assert native.call_args.kwargs["names"] is None
