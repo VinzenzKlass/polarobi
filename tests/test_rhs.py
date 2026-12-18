@@ -178,6 +178,77 @@ def test_variable_rhs_original_rows_selectors_model_free(
 
 
 @pytest.mark.parametrize("module_api", (False, True))
+@pytest.mark.parametrize("variable_rhs", (False, True))
+@pytest.mark.parametrize("selector", ("last", "nth", "selector"))
+def test_inferred_rows_selectors_model_free(
+    monkeypatch: pytest.MonkeyPatch, module_api: bool, variable_rhs: bool, selector: str
+) -> None:
+    calls: list[pl.DataFrame] = []
+
+    def capture(
+        cmodel: object,
+        vars_: pl.Series,
+        coefs: pl.Series,
+        sense: pl.Series,
+        rhs: pl.Series,
+        num_vars: int,
+        *,
+        names: pl.Series | None,
+    ) -> None:
+        assert names is not None
+        calls.append(
+            pl.DataFrame(
+                {"vars": vars_, "coefs": coefs, "sense": sense, "rhs": rhs, "names": names}
+            )
+        )
+
+    def target(model: gp.Model, kind: str) -> dict[str, object]:
+        return {}
+
+    def added(model: gp.Model, kind: str, n: int) -> None:
+        pass
+
+    monkeypatch.setattr(_native, "add_constrs", capture)
+    monkeypatch.setattr(_handles, "target", target)
+    monkeypatch.setattr(_handles, "added", added)
+    model = cast(
+        gp.Model,
+        SimpleNamespace(
+            _has_pending_deletions=lambda: False,
+            _internal_vars=[None] * 3,
+            _constrs=[],
+            _cmodel=None,
+        ),
+    )
+    terms = pl.DataFrame({"y_idx": [2, 1, 2], "idx": pl.Series([0, 0, 0], dtype=pl.UInt32)})
+    match selector:
+        case "last":
+            value = pl.last()
+        case "nth":
+            value = pl.nth(-1)
+        case _:
+            value = cs.last()
+    rhs = polarobi.var("y_idx", coef=value) if variable_rhs else value
+    sense = pl.when(value > 1).then(pl.lit("<=")).otherwise(pl.lit(">="))
+    name = value.cast(pl.String)
+    if module_api:
+        result = polarobi.add_constrs(model, (terms,), by="y_idx", sense=sense, rhs=rhs, name=name)
+    else:
+        result = grb(terms).add_constrs(model, by="y_idx", sense=sense, rhs=rhs, name=name)
+    assert result.to_dict(as_series=False) == {"y_idx": [2, 1], "idx": [0, 1]}
+    assert len(calls) == 1
+    assert calls[0].get_column("vars").to_list() == (
+        [[0, 0, 2], [0, 1]] if variable_rhs else [[0, 0], [0]]
+    )
+    assert calls[0].get_column("coefs").to_list() == (
+        [[1.0, 1.0, -2.0], [1.0, -1.0]] if variable_rhs else [[1.0, 1.0], [1.0]]
+    )
+    assert calls[0].get_column("rhs").to_list() == ([0.0, 0.0] if variable_rhs else [2.0, 1.0])
+    assert calls[0].get_column("sense").to_list() == [ord("<"), ord(">")]
+    assert calls[0].get_column("names").to_list() == ["2\0", "1\0"]
+
+
+@pytest.mark.parametrize("module_api", (False, True))
 @pytest.mark.parametrize("drop_empty", (False, True))
 @pytest.mark.parametrize("coef_kind", ("default", "scalar", "column", "expr", "series"))
 def test_variable_rhs(module_api: bool, drop_empty: bool, coef_kind: str) -> None:

@@ -188,7 +188,8 @@ def add_constrs(
     grouped = terms.group_by(by, maintain_order=True).agg(vars_, coefs)
     given = rows is not None
     if rows is None:
-        rows = grouped
+        # Inferred row expressions see only keys, never the internal term lists.
+        rows = grouped.select(by)
     # Per-row inputs are evaluated against `rows` as given, so a Series lines up with it, and
     # are then dropped along with rows that have no terms. gurobipy turns a -0.0 bound into 0.0
     # (polars simplifies `x + 0.0` to `x`, so that does not work here).
@@ -225,6 +226,8 @@ def add_constrs(
         )
         if not drop_empty:
             rows = rows.with_columns(pl.col(vars_).fill_null([]), pl.col(coefs).fill_null([]))
+    else:
+        rows = rows.with_columns(grouped.get_column(vars_), grouped.get_column(coefs))
     if isinstance(rhs, Var):
         # Append per row, not per key: repeated keys may have different RHS variables.
         # Empty-row filtering still depends only on the original LHS terms.
