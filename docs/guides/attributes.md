@@ -79,5 +79,20 @@ Like any attribute change in gurobipy, the new values take effect on the next `u
 
 `idx` holds the index an element had when it was added. Removing elements before it shifts indices down on the next
 update, as it does for gurobipy's `Var.index`, and frames from before the removal then point at the wrong elements.
-If you remove elements, read the indices of the remaining ones again, for example with
-[`handles`](gurobipy.md#handles) and `Var.index`.
+Save the [handles](gurobipy.md#handles) **before removal**. Looking them up afterward with old indices
+can select different variables. For example, given a nonempty frame `x` with one row per variable:
+
+```python
+variables = grb(x).handles(model)
+model.remove(variables[0])
+model.update()
+
+# Drop the removed row and read the new positions from the surviving handles in row order.
+x = x.slice(1).with_columns(
+    pl.Series("idx", [v.index for v in variables[1:]], dtype=x.schema["idx"])
+)
+```
+
+Refresh any other frames that reference shifted variables and rebuild grouped sums from the updated
+frames. For constraint removals, save `grb(rows).handles(model, kind="constr")` before removal and
+read the surviving constraints' indices after the update.

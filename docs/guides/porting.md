@@ -102,7 +102,11 @@ depend on a particular name format, pass an expression, such as
 | `quicksum(x[k] for k in keys)` | A terms frame with `idx`; `coef` defaults to 1 |
 | `quicksum(e1 + e2)` across families | `add_constrs(model, [(df1, c1), (df2, c2)], ...)` |
 | One `model.addLConstr(quicksum(...) <= b)` | `grb(terms).add_constr(model, sense="<=", rhs=b)` |
-| `expr <= big_m * y` | `y`'s terms with `coef=-big_m`, `rhs=0` |
+| Reuse a `LinExpr` | `load = grb(x).sum(by=keys, coef="quantity")`, then `load.add_constrs(...)` |
+| `expr <= capacity * y` | `sense="<=", rhs=polarobi.var("y_idx", coef="capacity")` on the constraint rows |
+| Lower and upper bounds scaled by `y` | `grb(x).add_bounds(model, rows, by=keys, lb="minimum", ub="capacity", active="y_idx")` |
+| `model.setObjective(expr, GRB.MINIMIZE)` | `polarobi.set_objective(model, x, coef="cost", sense="min")` |
+| Minimize costs across two families | `polarobi.set_objective(model, [(x, "cost"), (y, "penalty")], sense="min")` |
 | `if not exprs: continue` | Default `drop_empty=True`, or a filtered rows frame |
 | `for row in df.iter_rows(): model.addLConstr(...)` | `grb(terms).add_constrs(model, df, by=keys, ...)` |
 | `y.setAttr("ub", 0)` for some groups | `grb(y.filter(...)).set(model, "UB", 0.0)` |
@@ -112,7 +116,7 @@ depend on a particular name format, pass an expression, such as
 
 ## Checking the Port
 
-Two models built from the same data should be identical, not just equally good. Compare them before switching:
+Compare both models on representative inputs before switching:
 
 ```python
 for m in (old_model, new_model):
@@ -127,3 +131,11 @@ assert old_model.Fingerprint == new_model.Fingerprint
 `Fingerprint` depends on the order of variables and constraints. If the original model builds its constraints from
 `group_by` or `unique` without `maintain_order=True`, its order changes from run to run, and so does its
 fingerprint. Make the original deterministic first, then compare.
+
+| Difference | What to check first |
+|---|---|
+| `NumVars` | Filters, duplicate keys and joins that multiply rows |
+| `NumConstrs` | Missing groups, empty rows and `drop_empty` |
+| `NumNZs` | Join cardinality, repeated terms and [floating-point cancellation](../concepts/equivalence.md#where-polarobi-differs) |
+| `Fingerprint` | Element order, coefficients, bounds, objective and constraint senses |
+| Objective value after solving | Objective terms and sense, termination status and optimality gap |

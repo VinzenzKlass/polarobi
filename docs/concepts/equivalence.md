@@ -4,16 +4,20 @@ description: What polarobi guarantees about the models it builds, and how that i
 ---
 
 !!! tip "TL;DR"
-    For every operation that gurobipy also offers, polarobi builds exactly the model gurobipy builds: the same
-    variables, constraints, coefficients, names and order, down to signed zeros. Its test suite checks that against
-    gurobipy itself on random inputs.
+    For supported operations with equivalent inputs and valid indices, polarobi builds the same model as
+    gurobipy, subject to the [differences below](#where-polarobi-differs). In particular, repeated terms
+    can produce different coefficients when the summation order matters.
+
+## Model indices
+
+Variable and constraint indices are positions in the model that created them. Use them only with that model.
+After removing variables or constraints and updating the model, rebuild or remap the affected index columns
+before reusing them. An old index can still be in range but refer to a different element.
 
 ## The Guarantee
 
-Take any sequence of model edits that can be written with gurobipy: adding variables with `addVars` or `addVar`,
-constraints with `addConstrs` or `addLConstr`, setting attributes, removing elements and updating, in any mix with
-plain gurobipy calls. Doing the same through polarobi produces a model that is identical to gurobipy's in every
-respect Gurobi exposes:
+You can interleave polarobi operations with plain gurobipy calls, including removals and updates.
+For equivalent sequences of supported edits, the guarantee covers:
 
 - model attributes, including `NumNZs` and `Fingerprint`
 - every variable's name, bounds, objective coefficient, type and branching priority
@@ -42,13 +46,14 @@ Matching gurobipy exactly means following some rules that are easy to miss. pola
 
 ## Where polarobi Differs
 
-- **Failed calls change nothing.** polarobi validates its input before its single call into Gurobi and registers
-  handles only after it succeeded. gurobipy, by contrast, raises for duplicate keys in `addVars` only after adding
-  the variables.
-- **Repeated variables are summed left to right.** gurobipy sums a variable that repeats within a constraint in
-  the order of an unstable sort, which depends on the row's other terms and has no rule worth reproducing. Where a
-  sum depends on its order, the last bit of the coefficient can differ; polarobi's order is fixed and the same on
-  every platform. The test suite's reference implementation sums repeats left to right as well.
+- **Input validation precedes model changes.** For example, polarobi rejects duplicate keys before adding
+  variables, while gurobipy's `addVars` raises after adding them. Once Gurobi has modified the model,
+  polarobi cannot guarantee rollback. If handle registration fails after an addition, discard the model.
+- **Repeated variables are summed left to right.** gurobipy may combine terms in a different order.
+  When large terms cancel, the difference can determine whether a coefficient appears in the model at all:
+  `(1e16 + 1) - 1e16` evaluates to `0.0`, while `(1e16 - 1e16) + 1` evaluates to `1.0`.
+  For exact agreement, aggregate terms once and supply both implementations with the same single coefficient
+  per variable per constraint. The test reference uses polarobi's left-to-right order for repeats.
 - **Inputs gurobipy cannot express** have their own rules: a Series of right-hand sides lines up with the rows frame
   as given, and `add_constr` (or `by=[]`) sums all terms into a single constraint.
 

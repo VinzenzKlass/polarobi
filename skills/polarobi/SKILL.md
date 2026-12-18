@@ -256,7 +256,7 @@ When terms or rows come out of them, pass `maintain_order=True` (or sort), or th
 
 ## Verifying a model
 
-When porting from gurobipy, or whenever correctness matters, build both versions and compare:
+When porting from gurobipy, build both versions on representative inputs and compare:
 
 ```python
 for m in (old, new):
