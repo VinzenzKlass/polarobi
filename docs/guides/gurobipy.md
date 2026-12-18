@@ -92,6 +92,15 @@ The default sense is `"max"`; use `"min"` to minimize. Each call replaces the en
 coefficients on variables omitted from the terms, the constant and quadratic terms. An empty frame clears it.
 The function leaves pending additions lazy, updating only if the model has pending deletions.
 
+Coefficients are evaluated against each original source, before index conversion, so expressions retain the
+source's column dtypes and arithmetic. Non-empty sources accept non-null signed/unsigned integer indices or
+finite floating-point indices with whole-number values. Each index must satisfy
+`0 <= index < number of model variables`, including pending additions after syncing pending deletions.
+Boolean, string, temporal, decimal and nested index dtypes are rejected before any source coercion.
+Invalid indices raise `ValueError`, as do an invalid sense, an empty source sequence or a coefficient Series
+with the wrong length. Zero-row sources are ignored, including frames with a Null-typed index column;
+if all supplied sources are empty, the objective is cleared.
+
 Model settings and objectives that are easier to write as gurobipy expressions still work as usual:
 
 ```python

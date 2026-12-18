@@ -113,6 +113,33 @@ def test_add_constr(benchmark: BenchmarkFixture, env: gp.Env, keys: pl.DataFrame
     benchmark.pedantic(add, setup=with_vars(env, keys))
 
 
+def test_set_objective(benchmark: BenchmarkFixture, env: gp.Env, keys: pl.DataFrame) -> None:
+    """Replace the objective with a cost coefficient for each of `ROWS` variables."""
+
+    def set_objective(model: gp.Model, x: pl.DataFrame) -> None:
+        polarobi.set_objective(model, x, coef="cost")
+
+    benchmark.pedantic(set_objective, setup=with_vars(env, keys))
+
+
+def test_set_objective_multi_source(
+    benchmark: BenchmarkFixture, env: gp.Env, keys: pl.DataFrame
+) -> None:
+    """Replace the objective with `ROWS` terms split between two original sources."""
+
+    def setup() -> tuple[tuple[Any, ...], dict[str, Any]]:
+        model = gp.Model(env=env)
+        x = grb(keys).add_vars(model, by=["i", "j"], ub=1.0, obj="cost", vtype="B", name="x")
+        half = ROWS // 2
+        sources = ((x.head(half), "cost"), (x.tail(ROWS - half), -pl.col("cost")))
+        return (model, sources), {}
+
+    def set_objective(model: gp.Model, sources: tuple[polarobi.Source, ...]) -> None:
+        polarobi.set_objective(model, sources)
+
+    benchmark.pedantic(set_objective, setup=setup)
+
+
 def test_set(benchmark: BenchmarkFixture, env: gp.Env, keys: pl.DataFrame) -> None:
     """A float attribute from a column, one from a scalar, and an int attribute from a column."""
 

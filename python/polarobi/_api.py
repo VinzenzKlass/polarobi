@@ -244,32 +244,44 @@ def set_objective(
     (`frame`, `(frame, coef)` or `(frame, coef, var)`). Repeated variable indices are allowed and
     their coefficients are summed. Variables not present in the terms get a zero coefficient.
     Previous constant and quadratic objective terms are removed. An empty frame clears the
-    objective.
+    objective; zero-row sources are skipped, even if their index column has dtype Null.
     Does not call `model.update()`, unless the model has pending deletions.
+
+    Non-empty sources require non-null signed/unsigned integer indices or finite, integer-valued
+    floating-point indices. Every index must satisfy `0 <= index < number of model variables`,
+    including pending additions after syncing pending deletions. Boolean, string, temporal,
+    decimal and nested index dtypes are rejected. Each source's indices are checked before casting;
+    coefficients are evaluated against the original source without changing its column dtypes.
 
     :param model: The Gurobi model whose objective to replace.
     :param terms: Objective terms as one DataFrame or multiple term sources.
     :param sense: Objective sense: `"max"` or `"min"`.
     :param var: Column name for variable indices when `terms` is a single DataFrame.
     :param coef: Coefficient for each term when `terms` is a single DataFrame.
+    :raises ValueError: Invalid sense, empty source sequence, invalid variable indices or a
+        coefficient Series whose length differs from the source's row count.
     """
     if sense not in ("max", "min"):
         raise ValueError('sense must be "max" or "min"')
     _sync(model)
     nvars = len(model._internal_vars)
-    if not isinstance(terms, pl.DataFrame):
-        sources: list[Source] = []
-        for i, source in enumerate(terms):
-            frame, source_coef, source_var = _unpack_source(source, i)
-            # Relaxed concatenation can turn Boolean or temporal indices into valid integers.
-            indices = _objective_indices(frame.get_column(source_var), nvars)
-            sources.append((frame.with_columns(indices.alias(source_var)), source_coef, source_var))
-        terms, var, coef = _concat_sources(sources, ()), _ROW + "var", _ROW + "coef"
+    sources: Sequence[Source] = ((terms, coef, var),) if isinstance(terms, pl.DataFrame) else terms
+    if not sources:
+        raise ValueError("terms must contain at least one source")
     objective = gp.LinExpr()
-    if terms.height:
-        indices = _objective_indices(terms.get_column(var), nvars)
-        coefficients = _column(terms, coef, pl.Float64)
-        objective.addTerms(coefficients.to_list(), handles(model, indices, kind="var"))
+    coefficients: list[float] = []
+    variables: list[Any] = []
+    for i, source in enumerate(sources):
+        frame, source_coef, source_var = _unpack_source(source, i)
+        if not frame.height:
+            continue
+        # Evaluate coefficients before normalizing indices, preserving the source's arithmetic.
+        source_coefficients = _column(frame, source_coef, pl.Float64)
+        indices = _objective_indices(frame.get_column(source_var), nvars)
+        coefficients.extend(source_coefficients.to_list())
+        variables.extend(handles(model, indices, kind="var"))
+    if coefficients:
+        objective.addTerms(coefficients, variables)
     model.setObjective(objective, gp.GRB.MAXIMIZE if sense == "max" else gp.GRB.MINIMIZE)
 
 
