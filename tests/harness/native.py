@@ -56,7 +56,19 @@ def add_constr(model: gp.Model, spec: AddConstr) -> pl.DataFrame:
 
 
 def add_constrs(model: gp.Model, spec: AddConstrs) -> pl.DataFrame:
-    result: pl.DataFrame = spec.terms.grb.add_constrs(
+    if spec.cached:
+        grouped = spec.terms.grb.sum(by=spec.by, coef=spec.coef, var=spec.var)
+        result: pl.DataFrame = grouped.add_constrs(
+            model,
+            spec.rows,
+            sense=spec.sense,
+            rhs=spec.rhs,
+            name=spec.name,
+            drop_empty=spec.drop_empty,
+            idx=spec.idx,
+        )
+        return result
+    result = spec.terms.grb.add_constrs(
         model,
         spec.rows,
         by=spec.by,

@@ -5,8 +5,9 @@ import gurobipy as gp
 import polars as pl
 
 from . import _handles, _native
+from ._models import IntoColumn as IntoColumn
+from ._models import Var
 
-type IntoColumn = pl.Series | pl.Expr | str | float | int
 type Coef = IntoColumn
 type Sense = Literal["<", "<=", ">", ">=", "=", "=="]
 type Source = pl.DataFrame | tuple[pl.DataFrame, Coef] | tuple[pl.DataFrame, Coef, str]
@@ -21,6 +22,7 @@ _SENSE = {
     "==": ord("="),
 }
 _ROW = "__polarobi_row"
+_constr_columns = tuple(_ROW + column for column in ("vars", "coefs", "sense", "rhs", "name"))
 _INDEX_TYPES = (pl.Int32, pl.UInt32)
 # Names go to the native calls with their C terminator, which then read them in place.
 _NUL = "\0"
@@ -141,7 +143,7 @@ def add_constrs(
     *,
     by: str | Sequence[str],
     sense: Sense | pl.Series | pl.Expr,
-    rhs: IntoColumn = 0.0,
+    rhs: IntoColumn | Var = 0.0,
     name: str | pl.Expr | None = None,
     var: str = "idx",
     coef: IntoColumn = 1.0,
@@ -160,7 +162,8 @@ def add_constrs(
     :param by: Columns to use as keys for grouping terms into constraints.
     :param sense: Constraint sense: `<` or `<=` (less than or equal), `>` or `>=`
         (greater than or equal), or `=` or `==` (equal).
-    :param rhs: Right-hand side for constraints.
+    :param rhs: Right-hand side for constraints. `polarobi.var(column, coef=1.0)` references
+        a variable in each row; its coefficient is evaluated against the rows frame.
     :param name: Name for constraints.
     :param var: Column name for variable indices when `terms` is a single DataFrame.
     :param coef: Coefficient for each term when `terms` is a single DataFrame.
@@ -168,13 +171,29 @@ def add_constrs(
     :param idx: Column name for constraint indices.
     :return: DataFrame with added constraints.
     """
-    by = [by] if isinstance(by, str) else list(by)
-    if not isinstance(terms, pl.DataFrame):
-        # Each source is `frame`, `(frame, coef)` or `(frame, coef, var)`: one terms frame.
-        terms, var, coef = _concat_sources(terms, by), _ROW + "var", _ROW + "coef"
+    by = (by,) if isinstance(by, str) else tuple(by)
     if not by:
-        return _add_constr_over_all(model, terms, rows, sense, rhs, name, var, coef, idx)
-    _sync(model)
+        if rows is not None:
+            raise ValueError("rows need key columns: pass `by`")
+        name = pl.lit(name) if isinstance(name, str) else name
+    grouped = prepare_constr_terms(terms, by=by, coef=coef, var=var)
+    added = add_grouped_constrs(
+        model,
+        grouped,
+        rows,
+        by=by or ("__polarobi_all",),
+        sense=sense,
+        rhs=rhs,
+        name=name,
+        drop_empty=drop_empty,
+        idx=idx,
+    )
+    return added if by or idx == "__polarobi_all" else added.drop("__polarobi_all")
+
+
+def _group_terms(
+    terms: pl.DataFrame, by: Sequence[str], var: str, coef: IntoColumn
+) -> pl.DataFrame:
     vars_, coefs = _ROW + "vars", _ROW + "coefs"
     index = pl.col(var)
     if not isinstance(terms.schema.get(var), _INDEX_TYPES):
@@ -183,21 +202,92 @@ def add_constrs(
     # One list of variables and one of coefficients per key, keys in order of first appearance
     # and terms in their order. The lists are the CSR Gurobi takes: Arrow stores a list column
     # as one flat array of items plus the offset of each row into it.
-    grouped = terms.group_by(by, maintain_order=True).agg(vars_, coefs)
+    return terms.group_by(by, maintain_order=True).agg(vars_, coefs)
+
+
+def prepare_constr_terms(
+    term_sources: pl.DataFrame | Sequence[Source],
+    *,
+    by: Sequence[str],
+    coef: IntoColumn = 1.0,
+    var: str = "idx",
+) -> pl.DataFrame:
+    """Evaluate term inputs and group Arrow-backed variable/coefficient lists in key order."""
+    if isinstance(term_sources, pl.DataFrame) and by:
+        terms = term_sources
+    else:
+        # Resolve selectors against the original frame before adding the synthetic key.
+        sources = (
+            ((term_sources, coef, var),) if isinstance(term_sources, pl.DataFrame) else term_sources
+        )
+        terms = _concat_sources(sources, by)
+        var, coef = _ROW + "var", _ROW + "coef"
+    if not by:
+        terms = terms.with_columns(pl.lit(True).alias("__polarobi_all"))
+    return _group_terms(terms, by or ("__polarobi_all",), var, coef)
+
+
+def add_grouped_constrs(
+    model: gp.Model,
+    grouped: pl.DataFrame,
+    rows: pl.DataFrame | None = None,
+    *,
+    by: Sequence[str],
+    sense: Sense | pl.Series | pl.Expr,
+    rhs: IntoColumn | Var = 0.0,
+    name: str | pl.Expr | None = None,
+    drop_empty: bool = True,
+    idx: str = "idx",
+) -> pl.DataFrame:
+    """Align a prepared terms frame and insert it through the shared native call."""
+    aligned = align_constr_rows(
+        grouped, rows, by=by, sense=sense, rhs=rhs, name=name, drop_empty=drop_empty
+    )
+    return insert_constr_rows(model, aligned, idx=idx)
+
+
+def align_constr_rows(
+    grouped: pl.DataFrame,
+    rows: pl.DataFrame | None = None,
+    *,
+    by: Sequence[str],
+    sense: Sense | pl.Series | pl.Expr,
+    rhs: IntoColumn | Var = 0.0,
+    name: str | pl.Expr | None = None,
+    drop_empty: bool = True,
+) -> pl.DataFrame:
+    """Evaluate row inputs before attaching grouped lists; never modify a model."""
+    vars_, coefs = _ROW + "vars", _ROW + "coefs"
     given = rows is not None
     if rows is None:
-        rows = grouped
+        # Inferred row expressions see only keys, never the internal term lists.
+        rows = grouped.select(*by)
+    if conflicts := set(_constr_columns).intersection(rows.columns):
+        raise ValueError(
+            "rows must not contain reserved constraint columns: " + ", ".join(sorted(conflicts))
+        )
     # Per-row inputs are evaluated against `rows` as given, so a Series lines up with it, and
     # are then dropped along with rows that have no terms. gurobipy turns a -0.0 bound into 0.0
     # (polars simplifies `x + 0.0` to `x`, so that does not work here).
     names = _names(rows, name, by)
-    bound = _column(rows, rhs, pl.Float64)
+    senses = _sense(rows, sense)
+    if isinstance(rhs, Var):
+        rhs_index = rows.get_column(rhs.column)
+        if not rhs_index.dtype.is_integer():
+            raise TypeError("RHS variable indices must have an integer dtype")
+        rows = rows.with_columns(
+            rhs_index.cast(pl.Int32).alias(_ROW + "rhsvar"),
+            (-_column(rows, rhs.coef, pl.Float64)).alias(_ROW + "rhscoef"),
+        )
+        bound = _column(rows, 0.0, pl.Float64)
+    else:
+        bound = _column(rows, rhs, pl.Float64)
     rows = rows.with_columns(
         bound.to_frame()
         .select(pl.when(bound == 0).then(0.0).otherwise(bound))
         .to_series()
         .alias(_ROW + "rhs"),
-        _sense(rows, sense).alias(_ROW + "sense"),
+        senses.alias(_ROW + "sense"),
         *([] if names is None else [names.alias(_ROW + "name")]),
     )
     if given:
@@ -212,161 +302,36 @@ def add_constrs(
         )
         if not drop_empty:
             rows = rows.with_columns(pl.col(vars_).fill_null([]), pl.col(coefs).fill_null([]))
+    else:
+        rows = rows.with_columns(grouped.get_column(vars_), grouped.get_column(coefs))
+    if isinstance(rhs, Var):
+        # Append after LHS alignment: repeated rows retain their own RHS and empty-row policy.
+        rows = rows.with_columns(
+            pl.concat_list(pl.col(vars_).cast(pl.List(pl.Int32)), pl.col(_ROW + "rhsvar")).alias(
+                vars_
+            ),
+            pl.concat_list(pl.col(coefs), pl.col(_ROW + "rhscoef")).alias(coefs),
+        )
+    return rows
+
+
+def insert_constr_rows(model: gp.Model, rows: pl.DataFrame, *, idx: str = "idx") -> pl.DataFrame:
+    """Insert aligned Arrow list columns and register gurobipy handles in one native call."""
+    _sync(model)
     n, start = rows.height, len(model._constrs)
     _native.add_constrs(
         model._cmodel,
-        rows.get_column(vars_),
-        rows.get_column(coefs),
+        rows.get_column(_ROW + "vars"),
+        rows.get_column(_ROW + "coefs"),
         rows.get_column(_ROW + "sense"),
         rows.get_column(_ROW + "rhs"),
         len(model._internal_vars),
-        names=None if names is None else rows.get_column(_ROW + "name"),
+        names=rows.get_column(_ROW + "name") if _ROW + "name" in rows.columns else None,
         **_handles.target(model, "constr"),
     )
     _handles.added(model, "constr", n)
-    hidden = [c for c in rows.columns if c.startswith(_ROW)]
+    hidden = [c for c in _constr_columns if c in rows.columns]
     return rows.drop(hidden).with_columns(_index(start, n).alias(idx))
-
-
-def add_bounds(
-    model: gp.Model,
-    terms: pl.DataFrame | Sequence[Source],
-    rows: pl.DataFrame,
-    *,
-    by: str | Sequence[str],
-    lb: IntoColumn | None = None,
-    ub: IntoColumn | None = None,
-    active: str | None = None,
-    name: str | pl.Expr | None = None,
-    var: str = "idx",
-    coef: IntoColumn = 1.0,
-    drop_empty: bool = True,
-    idx: str = "idx",
-) -> pl.DataFrame:
-    """Add `lb <= sum(coef * x[var]) <= ub` for each row.
-
-    With `active`, bounds multiply the variable indexed by that column of `rows`:
-    `lb * y <= sum(coef * x[var]) <= ub * y`. This is a linear formulation, not an
-    indicator constraint; callers normally use a binary activation variable.
-
-    :param model: The Gurobi model to add constraints to.
-    :param terms: DataFrame or sources (`frame`, `(frame, coef)` or `(frame, coef, var)`).
-    :param rows: Bounds and optional activation indices, one row per bounded expression.
-        Repeated keys create separate constraints with their own bounds and activation.
-        Columns starting with the reserved prefix `__polarobi_row` are rejected.
-    :param by: Nonempty key columns matching terms to rows.
-    :param lb: Lower bounds evaluated against original rows; None omits lower constraints.
-    :param ub: Upper bounds evaluated against original rows; None omits upper constraints.
-    :param active: Optional variable-index column in rows, with integer dtype and no nulls.
-    :param name: Constraint names evaluated against original rows; string prefixes get
-        `_lb` and `_ub` suffixes.
-    :param var: Variable-index column for a single terms frame.
-    :param coef: Term coefficients for a single terms frame.
-    :param drop_empty: Drop rows with no matching expression terms, even with activation.
-    :param idx: Output constraint-index column, which must not already exist in rows.
-        Use `idx="c_idx"` when rows carries activation indices in `idx`.
-    :return: Rows with `bound` (`lb` or `ub`) and `idx`, lower constraints first.
-        Infinite lower/upper bounds in the unbounded direction are omitted.
-    """
-    by = (by,) if isinstance(by, str) else tuple(by)
-    if not by:
-        raise ValueError("rows need key columns: pass `by`")
-    if lb is None and ub is None:
-        raise ValueError("add_bounds needs at least one of lb or ub")
-    if "bound" in rows.columns or idx == "bound":
-        raise ValueError("'bound' is reserved for the bound side in add_bounds")
-    if idx in rows.columns:
-        raise ValueError(f"output index column {idx!r} already exists in rows")
-    if idx.startswith(_ROW) or any(column.startswith(_ROW) for column in rows.columns):
-        raise ValueError(f"column prefix {_ROW!r} is reserved in add_bounds")
-    if not isinstance(terms, pl.DataFrame):
-        terms, var, coef = _concat_sources(terms, by), _ROW + "var", _ROW + "coef"
-    term_var, term_coef = _ROW + "var", _ROW + "coef"
-    terms = terms.select(
-        *by,
-        _indices(terms.get_column(var)).alias(term_var),
-        _expr(coef).cast(pl.Float64).alias(term_coef),
-    )
-    activation: pl.Series | None = None
-    if active is not None:
-        activation = rows.get_column(active)
-        if activation.has_nulls():
-            raise ValueError("activation indices must not contain nulls")
-        if not activation.dtype.is_integer():
-            raise ValueError("activation indices must have integer dtype")
-        activation = activation.cast(pl.Int32)
-    lower = _optional_column(rows, lb, pl.Float64)
-    upper = _optional_column(rows, ub, pl.Float64)
-    for bounds in (lower, upper):
-        if bounds is not None and (bounds.has_nulls() or bounds.is_nan().any()):
-            raise ValueError("bounds must not contain nulls or NaN")
-    lower_names = _names(rows, f"{name}_lb" if isinstance(name, str) else name, by)
-    upper_names = _names(rows, f"{name}_ub" if isinstance(name, str) else name, by)
-    columns = {
-        "lb": lower,
-        "ub": upper,
-        "active": activation,
-        "lb_names": lower_names,
-        "ub_names": upper_names,
-    }
-    rows = rows.with_columns(
-        *(column.alias(_ROW + key) for key, column in columns.items() if column is not None)
-    )
-    grouped = terms.group_by(by, maintain_order=True).agg(term_var, term_coef)
-    rows = rows.join(
-        grouped,
-        on=by,
-        how="inner" if drop_empty else "left",
-        maintain_order="left",
-        nulls_equal=True,
-    )
-    if not drop_empty:
-        rows = rows.with_columns(pl.col(term_var).fill_null([]), pl.col(term_coef).fill_null([]))
-    _sync(model)
-    prepared = _native.prepare_bounds(
-        rows.get_column(term_var),
-        rows.get_column(term_coef),
-        len(model._internal_vars),
-        **{
-            key: None if column is None else rows.get_column(_ROW + key)
-            for key, column in columns.items()
-        },
-    )
-    positions, sides = pl.Series(prepared.rows), pl.Series(prepared.side)
-    n, start = positions.len(), len(model._constrs)
-    _native.add_bounds(model._cmodel, prepared, **_handles.target(model, "constr"))
-    _handles.added(model, "constr", n)
-    return (
-        rows.drop(column for column in rows.columns if column.startswith(_ROW))
-        .select(pl.all().gather(positions))
-        .with_columns(
-            sides.replace_strict({0: "lb", 1: "ub"}).alias("bound"), _index(start, n).alias(idx)
-        )
-    )
-
-
-def _add_constr_over_all(
-    model: gp.Model,
-    terms: pl.DataFrame,
-    rows: pl.DataFrame | None,
-    sense: Sense | pl.Series | pl.Expr,
-    rhs: IntoColumn,
-    name: str | pl.Expr | None,
-    var: str,
-    coef: IntoColumn,
-    idx: str,
-) -> pl.DataFrame:
-    """Without key columns, all terms form a single constraint."""
-    if rows is not None:
-        raise ValueError("rows need key columns: pass `by`")
-    key = "__polarobi_all"
-    terms = terms.with_columns(pl.lit(True).alias(key))
-    # A plain name, not `name[True]`, as gurobipy names a constraint without keys.
-    name = pl.lit(name) if isinstance(name, str) else name
-    added = add_constrs(
-        model, terms, by=key, sense=sense, rhs=rhs, name=name, var=var, coef=coef, idx=idx
-    )
-    return added.drop(key)
 
 
 def _concat_sources(sources: Sequence[Source], by: Sequence[str]) -> pl.DataFrame:
@@ -547,3 +512,85 @@ def _key_text(column: str, dtype: pl.DataType) -> pl.Expr:
     else:
         raise TypeError(f"key column {column!r} has unsupported type {dtype} for names")
     return pl.when(value.is_null()).then(pl.lit("None")).otherwise(text)
+
+
+def add_bounds(
+    model: gp.Model,
+    terms: pl.DataFrame | Sequence[Source],
+    rows: pl.DataFrame,
+    *,
+    by: str | Sequence[str],
+    lb: IntoColumn | None = None,
+    ub: IntoColumn | None = None,
+    active: str | None = None,
+    name: str | pl.Expr | None = None,
+    var: str = "idx",
+    coef: IntoColumn = 1.0,
+    drop_empty: bool = True,
+    idx: str = "idx",
+) -> pl.DataFrame:
+    """Add `lb <= sum(coef * x[var]) <= ub` for each row.
+
+    With `active`, bounds multiply the variable indexed by that column of `rows`:
+    `lb * y <= sum(coef * x[var]) <= ub * y`. This is a linear formulation, not an
+    indicator constraint; callers normally use a binary activation variable.
+
+    :param model: The Gurobi model to add constraints to.
+    :param terms: DataFrame or sources (`frame`, `(frame, coef)` or `(frame, coef, var)`).
+    :param rows: Bounds and optional activation indices, one row per bounded expression.
+        Repeated keys create separate constraints with their own bounds and activation.
+        Columns starting with the reserved prefix `__polarobi_row` are rejected.
+    :param by: Nonempty key columns matching terms to rows.
+    :param lb: Lower bounds evaluated against original rows; None omits lower constraints.
+    :param ub: Upper bounds evaluated against original rows; None omits upper constraints.
+    :param active: Optional variable-index column in rows, with integer dtype and no nulls.
+    :param name: Constraint names evaluated against original rows; string prefixes get
+        `_lb` and `_ub` suffixes.
+    :param var: Variable-index column for a single terms frame.
+    :param coef: Term coefficients for a single terms frame.
+    :param drop_empty: Drop rows with no matching expression terms, even with activation.
+    :param idx: Output constraint-index column, which must not already exist in rows.
+        Use `idx="c_idx"` when rows carries activation indices in `idx`.
+    :return: Rows with `bound` (`lb` or `ub`) and `idx`, lower constraints first.
+        Infinite lower/upper bounds in the unbounded direction are omitted.
+    """
+    by = (by,) if isinstance(by, str) else tuple(by)
+    if not by:
+        raise ValueError("rows need key columns: pass `by`")
+    if lb is None and ub is None:
+        raise ValueError("add_bounds needs at least one of lb or ub")
+    if "bound" in rows.columns or idx == "bound":
+        raise ValueError("'bound' is reserved for the bound side in add_bounds")
+    if idx in rows.columns:
+        raise ValueError(f"output index column {idx!r} already exists in rows")
+    if idx.startswith(_ROW) or any(column.startswith(_ROW) for column in rows.columns):
+        raise ValueError(f"column prefix {_ROW!r} is reserved in add_bounds")
+    if active is not None:
+        activation = rows.get_column(active)
+        if activation.has_nulls():
+            raise ValueError("activation indices must not contain nulls")
+        if not activation.dtype.is_integer():
+            raise ValueError("activation indices must have integer dtype")
+    grouped = prepare_constr_terms(terms, by=by, coef=coef, var=var)
+    frames: list[pl.DataFrame] = []
+    for side, value in (("lb", lb), ("ub", ub)):
+        if value is None:
+            continue
+        bounds = _column(rows, value, pl.Float64)
+        if bounds.has_nulls() or bounds.is_nan().any():
+            raise ValueError("bounds must not contain nulls or NaN")
+        lower = side == "lb"
+        keep = bounds > -_INFINITY if lower else bounds < _INFINITY
+        names = _names(rows, f"{name}_{side}" if isinstance(name, str) else name, by)
+        values = bounds.filter(keep)
+        aligned = align_constr_rows(
+            grouped,
+            rows.filter(keep),
+            by=by,
+            sense=">=" if lower else "<=",
+            rhs=values if active is None else Var(active, values),
+            name=None if names is None else pl.lit(names.filter(keep).str.strip_suffix(_NUL)),
+            drop_empty=drop_empty,
+        )
+        frames.append(aligned.with_columns(pl.lit(side).alias("bound")))
+    return insert_constr_rows(model, pl.concat(frames), idx=idx)

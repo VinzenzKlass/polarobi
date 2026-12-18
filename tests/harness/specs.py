@@ -62,6 +62,7 @@ class AddConstrs:
     coef: IntoColumn = 1.0
     drop_empty: bool = True
     idx: str = "idx"
+    cached: bool = False
 
 
 @dataclass(frozen=True, slots=True)

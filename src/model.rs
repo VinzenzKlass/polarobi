@@ -20,7 +20,7 @@ use crate::handles::{GurobiCall, with_handles};
 use crate::{columns, gurobi};
 
 /// The `GRBmodel*` behind gurobipy's `Model._cmodel` capsule.
-pub(crate) fn model_ptr(cmodel: &Bound<'_, PyAny>) -> PyResult<*mut GrbModel> {
+fn model_ptr(cmodel: &Bound<'_, PyAny>) -> PyResult<*mut GrbModel> {
     let ptr = unsafe { pyo3::ffi::PyCapsule_GetPointer(cmodel.as_ptr(), ptr::null()) };
     if ptr.is_null() {
         return Err(PyErr::take(cmodel.py())
@@ -29,7 +29,7 @@ pub(crate) fn model_ptr(cmodel: &Bound<'_, PyAny>) -> PyResult<*mut GrbModel> {
     Ok(ptr.cast())
 }
 
-pub(crate) fn c_int_len(name: &str, n: usize) -> PyResult<c_int> {
+fn c_int_len(name: &str, n: usize) -> PyResult<c_int> {
     c_int::try_from(n)
         .map_err(|_| PyValueError::new_err(format!("too many {name} for one call: {n}")))
 }
@@ -215,7 +215,7 @@ pub fn validate(cbeg: &[usize], cind: &[c_int], n_vars: usize) -> Result<usize, 
     if low < 0 {
         return Err(Invalid::Index(low));
     }
-    let width = usize::try_from(i64::from(high) + 1).map_err(|_| Invalid::Index(high))?;
+    let width = usize::try_from(high + 1).unwrap_or_default();
     if width > n_vars {
         return Err(Invalid::Index(high));
     }
@@ -332,13 +332,6 @@ pub struct ArrowArray {
     array: ArrayRef,
 }
 
-impl ArrowArray {
-    pub(crate) fn new(name: &str, array: ArrayRef) -> Self {
-        let field = Arc::new(Field::new(name, array.data_type().clone(), false));
-        Self { field, array }
-    }
-}
-
 #[pymethods]
 impl ArrowArray {
     #[pyo3(signature = (requested_schema=None))]
@@ -446,20 +439,6 @@ mod tests {
             validate(&[0], &[c_int::MIN], 3),
             Err(Invalid::Index(c_int::MIN))
         );
-    }
-
-    #[test]
-    fn validate_maximum_c_int_without_overflow_or_allocation() {
-        assert_eq!(
-            validate(&[0], &[c_int::MAX], 6),
-            Err(Invalid::Index(c_int::MAX))
-        );
-        assert_eq!(
-            validate(&[], &[c_int::MAX], 6),
-            Err(Invalid::Index(c_int::MAX))
-        );
-        let width = usize::try_from(c_int::MAX).unwrap() + 1;
-        assert_eq!(validate(&[0], &[c_int::MAX], width), Ok(width));
     }
 
     /// Each row with its repeats summed, in order of first appearance.

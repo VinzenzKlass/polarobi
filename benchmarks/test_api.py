@@ -104,6 +104,31 @@ def test_add_constrs_repeats(benchmark: BenchmarkFixture, env: gp.Env, keys: pl.
     benchmark.pedantic(add, setup=with_vars(env, keys))
 
 
+def test_sum_prepare(benchmark: BenchmarkFixture, keys: pl.DataFrame) -> None:
+    """Prepare grouped term lists without measuring variable creation or insertion."""
+    terms = keys.with_columns(idx=pl.int_range(pl.len(), dtype=pl.UInt32))
+
+    def prepare(x: pl.DataFrame) -> None:
+        grb(x).sum(by="i")
+
+    benchmark.pedantic(prepare, args=(terms,))
+
+
+def test_sum_add_constrs(benchmark: BenchmarkFixture, env: gp.Env, keys: pl.DataFrame) -> None:
+    """Insert cached short rows; preparing the grouped sum is outside the measurement."""
+    variables = with_vars(env, keys)
+
+    def setup() -> tuple[tuple[Any, ...], dict[str, Any]]:
+        args, kwargs = variables()
+        model, x = args
+        return (model, grb(x).sum(by="i")), kwargs
+
+    def add(model: gp.Model, grouped: polarobi.GroupedExpr) -> None:
+        grouped.add_constrs(model, sense="<=", rhs=1.0, name="pick")
+
+    benchmark.pedantic(add, setup=setup)
+
+
 def test_add_constr(benchmark: BenchmarkFixture, env: gp.Env, keys: pl.DataFrame) -> None:
     """One constraint over every variable."""
 
