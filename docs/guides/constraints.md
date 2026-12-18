@@ -173,7 +173,10 @@ an expression or a Series. `rhs=var("y_idx", coef="moq")` instead references a v
 and its coefficient (default 1). Expressions and column names are evaluated against the explicit or
 inferred rows frame, and a Series lines up with that frame before empty rows are dropped. Without an
 explicit rows frame, the RHS variable-index column and any columns used by its coefficient must be
-grouping keys. Fractional RHS variable indices are rejected rather than truncated.
+grouping keys. RHS variable indices must have an integer dtype; float (including integral floats),
+Decimal and Boolean columns are rejected rather than converted. Row expressions, including positional
+selectors such as `pl.last()`, are evaluated against the original rows before internal helper columns
+are added.
 
 
 ## A Single Constraint

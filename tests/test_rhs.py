@@ -1,11 +1,13 @@
 """Variable RHS references must match explicit gurobipy expressions, row for row."""
 
+from decimal import Decimal
 from types import SimpleNamespace
 from typing import cast
 
 import gurobipy as gp
 import polarobi
 import polars as pl
+import polars.selectors as cs
 import pytest
 from polarobi import GurobiFrame as grb
 from polarobi import _handles, _native
@@ -14,13 +16,13 @@ from polarobi import _handles, _native
 @pytest.mark.parametrize("module_api", (False, True))
 @pytest.mark.parametrize("drop_empty", (False, True))
 @pytest.mark.parametrize("empty_terms", (False, True))
-@pytest.mark.parametrize("rhs_dtype", (pl.Int64, pl.Float64))
+@pytest.mark.parametrize("rhs_dtype", (pl.Int64, pl.UInt32))
 def test_variable_rhs_prepared_rows(
     monkeypatch: pytest.MonkeyPatch,
     module_api: bool,
     drop_empty: bool,
     empty_terms: bool,
-    rhs_dtype: type[pl.Int64] | type[pl.Float64],
+    rhs_dtype: type[pl.Int64] | type[pl.UInt32],
 ) -> None:
     """Check row assembly without needing a licensed Gurobi environment."""
     calls: list[pl.DataFrame] = []
@@ -89,23 +91,90 @@ def test_variable_rhs_prepared_rows(
 
 
 @pytest.mark.parametrize("module_api", (False, True))
-@pytest.mark.parametrize("rhs_index", (1.9, -0.5))
-def test_variable_rhs_fractional_indices_model_free(
-    monkeypatch: pytest.MonkeyPatch, module_api: bool, rhs_index: float
+@pytest.mark.parametrize(
+    "rhs_index", (1.9, -0.5, 1.0, Decimal("1.9"), Decimal("-0.5"), True, False)
+)
+def test_variable_rhs_noninteger_dtype_model_free(
+    monkeypatch: pytest.MonkeyPatch, module_api: bool, rhs_index: float | Decimal | bool
 ) -> None:
     def unexpected_add(*args: object, **kwargs: object) -> None:
-        pytest.fail("fractional RHS indices must be rejected before the native call")
+        pytest.fail("noninteger RHS dtypes must be rejected before the native call")
 
     monkeypatch.setattr(_native, "add_constrs", unexpected_add)
     model = cast(gp.Model, SimpleNamespace(_has_pending_deletions=lambda: False))
     terms = pl.DataFrame({"key": ["a"], "idx": pl.Series([0], dtype=pl.UInt32)})
     rows = pl.DataFrame({"key": ["a"], "y_idx": [rhs_index]})
     rhs = polarobi.var("y_idx")
-    with pytest.raises(ValueError, match="RHS variable indices must be integers"):
+    with pytest.raises(TypeError, match="RHS variable indices must have an integer dtype"):
         if module_api:
             polarobi.add_constrs(model, (terms,), rows, by="key", sense="<=", rhs=rhs)
         else:
             grb(terms).add_constrs(model, rows, by="key", sense="<=", rhs=rhs)
+
+
+@pytest.mark.parametrize("module_api", (False, True))
+@pytest.mark.parametrize("selector", ("last", "nth", "selector", "regex"))
+def test_variable_rhs_original_rows_selectors_model_free(
+    monkeypatch: pytest.MonkeyPatch, module_api: bool, selector: str
+) -> None:
+    calls: list[pl.DataFrame] = []
+
+    def capture(
+        cmodel: object,
+        vars_: pl.Series,
+        coefs: pl.Series,
+        sense: pl.Series,
+        rhs: pl.Series,
+        num_vars: int,
+        *,
+        names: pl.Series | None,
+    ) -> None:
+        assert names is not None
+        calls.append(pl.DataFrame({"vars": vars_, "coefs": coefs, "sense": sense, "names": names}))
+
+    def target(model: gp.Model, kind: str) -> dict[str, object]:
+        return {}
+
+    def added(model: gp.Model, kind: str, n: int) -> None:
+        pass
+
+    monkeypatch.setattr(_native, "add_constrs", capture)
+    monkeypatch.setattr(_handles, "target", target)
+    monkeypatch.setattr(_handles, "added", added)
+    model = cast(
+        gp.Model,
+        SimpleNamespace(
+            _has_pending_deletions=lambda: False,
+            _internal_vars=[None] * 3,
+            _constrs=[],
+            _cmodel=None,
+        ),
+    )
+    terms = pl.DataFrame({"key": ["a"], "idx": pl.Series([0], dtype=pl.UInt32)})
+    rows = pl.DataFrame({"key": ["a", "a"], "y_idx": [1, 2], "kind": [">=", "<="]})
+    match selector:
+        case "last":
+            sense = pl.last()
+        case "nth":
+            sense = pl.nth(-1)
+        case "selector":
+            sense = cs.last()
+        case _:
+            sense = pl.col("^kind$")
+    rhs = polarobi.var("y_idx", coef=pl.nth(1))
+    name = pl.concat_str(pl.last(), pl.lit("_name"))
+    if module_api:
+        result = polarobi.add_constrs(
+            model, (terms,), rows, by="key", sense=sense, rhs=rhs, name=name
+        )
+    else:
+        result = grb(terms).add_constrs(model, rows, by="key", sense=sense, rhs=rhs, name=name)
+    assert result.drop("idx").equals(rows)
+    assert len(calls) == 1
+    assert calls[0].get_column("vars").to_list() == [[0, 1], [0, 2]]
+    assert calls[0].get_column("coefs").to_list() == [[1.0, -1.0], [1.0, -2.0]]
+    assert calls[0].get_column("sense").to_list() == [ord(">"), ord("<")]
+    assert calls[0].get_column("names").to_list() == [">=_name\0", "<=_name\0"]
 
 
 @pytest.mark.parametrize("module_api", (False, True))

@@ -193,10 +193,11 @@ def add_constrs(
     # are then dropped along with rows that have no terms. gurobipy turns a -0.0 bound into 0.0
     # (polars simplifies `x + 0.0` to `x`, so that does not work here).
     names = _names(rows, name, by)
+    senses = _sense(rows, sense)
     if isinstance(rhs, Var):
         rhs_index = rows.get_column(rhs.column)
-        if rhs_index.dtype.is_float() and (rhs_index != rhs_index.floor()).any():
-            raise ValueError("RHS variable indices must be integers")
+        if not rhs_index.dtype.is_integer():
+            raise TypeError("RHS variable indices must have an integer dtype")
         rows = rows.with_columns(
             rhs_index.cast(pl.Int32).alias(_ROW + "rhsvar"),
             (-_column(rows, rhs.coef, pl.Float64)).alias(_ROW + "rhscoef"),
@@ -209,7 +210,7 @@ def add_constrs(
         .select(pl.when(bound == 0).then(0.0).otherwise(bound))
         .to_series()
         .alias(_ROW + "rhs"),
-        _sense(rows, sense).alias(_ROW + "sense"),
+        senses.alias(_ROW + "sense"),
         *([] if names is None else [names.alias(_ROW + "name")]),
     )
     if given:
