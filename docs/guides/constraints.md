@@ -132,10 +132,14 @@ load = polarobi.sum([(x_dist, "quantity"), (x_stock, "quantity")], by="factory")
 load.add_constrs(model, factories, sense="<=", rhs="capacity")
 ```
 
-Both return a `GroupedExpr` backed by a frame of per-key variable and coefficient lists, not Python
-expressions per constraint. `by`, `coef` and `var` are fixed at creation; coefficient expressions are
-evaluated then. No model is modified until `add_constrs` is called. Each call adds a new family without
-regrouping, with the same row alignment, naming, repeated-key and `drop_empty` behavior as `add_constrs`.
+Both return a `GroupedExpr` with a frame of grouping keys and an immutable Rust-owned CSR cache,
+not Python expressions per constraint. Polars evaluates coefficients and groups terms; Rust reads
+those Arrow lists, merges repeated variables left to right and stores the prepared term buffers once.
+`by`, `coef` and `var` are fixed at creation. No model is modified until `add_constrs` is called.
+Insertion borrows the cached buffers for the original key order, or gathers only the selected rows
+when rows are reordered, repeated or missing, then passes them directly to Gurobi's C API. It does
+not regroup or merge the terms again. Each call adds a new family with the same row alignment,
+naming, repeated-key and `drop_empty` behavior as `add_constrs`.
 Omit `rows` to use keys in order of first appearance. `by=()` sums all terms into one constraint, takes
 no explicit rows frame and uses a plain name; empty terms produce no constraints.
 

@@ -51,7 +51,8 @@ load.add_constrs(model, sense=">=", rhs=0.0, name="lower")
 ```
 
 `polarobi.sum(term_sources, by=...)` also combines several variable families. Both return a
-frame-backed `GroupedExpr`; see [Reusable Grouped Sums](docs/guides/constraints.md#reusable-grouped-sums).
+`GroupedExpr` with Rust-owned term buffers and frame-backed keys;
+see [Reusable Grouped Sums](docs/guides/constraints.md#reusable-grouped-sums).
 
 ## How it works
 
