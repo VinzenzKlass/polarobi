@@ -6,12 +6,23 @@ import polars as pl
 
 from polarobi import _api
 from polarobi._api import IntoColumn, Sense, VType
+from polarobi._grouped import GroupedExpr, sum
 
 
 @pl.api.register_dataframe_namespace("grb")
 class GurobiFrame:
     def __init__(self, df: pl.DataFrame) -> None:
         self._df = df
+
+    def sum(
+        self, *, by: str | Sequence[str], coef: IntoColumn = 1.0, var: str = "idx"
+    ) -> GroupedExpr:
+        """Group this frame's linear terms once for reusable constraint families.
+
+        Coefficients are evaluated against this frame immediately. The returned expression's
+        `add_constrs(model, rows, ...)` accepts row inputs without repeating `by`, `coef` or `var`.
+        """
+        return sum(self._df, by=by, coef=coef, var=var)
 
     def add_vars(
         self,

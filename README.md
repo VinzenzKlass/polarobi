@@ -42,6 +42,17 @@ print(grb(x).get(model, "X").filter(pl.col("X") > 0.5))
 `grb(df)` is the typed form of polars' `df.grb` namespace: both do the same, but type checkers only see the first.
 See [Type Checking](https://vinzenzklass.github.io/polarobi/installation/#type-checking) for why.
 
+Reuse a left-hand side across constraint families without grouping its terms again:
+
+```python
+load = grb(x).sum(by="factory", coef="quantity")
+load.add_constrs(model, capacity, sense="<=", rhs="capacity", name="upper")
+load.add_constrs(model, sense=">=", rhs=0.0, name="lower")
+```
+
+`polarobi.sum(term_sources, by=...)` also combines several variable families. Both return a
+frame-backed `GroupedExpr`; see [Reusable Grouped Sums](docs/guides/constraints.md#reusable-grouped-sums).
+
 ## How it works
 
 - `Model._cmodel` holds the `GRBmodel*`. The native module binds to the Gurobi library that

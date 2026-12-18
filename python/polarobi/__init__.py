@@ -17,6 +17,7 @@ from polarobi._api import (
     add_var,
     set_objective,
 )
+from polarobi._grouped import GroupedExpr, sum
 
 _library.bind()
 
@@ -25,6 +26,7 @@ from polarobi._namespace import GurobiFrame  # noqa: E402 - importing registers 
 __all__ = [
     "Coef",
     "GurobiFrame",
+    "GroupedExpr",
     "IntoColumn",
     "ObjectiveSense",
     "Sense",
@@ -34,4 +36,5 @@ __all__ = [
     "add_constrs",
     "add_var",
     "set_objective",
+    "sum",
 ]
