@@ -5,6 +5,7 @@ import gurobipy as gp
 import polars as pl
 
 from ._api import IntoColumn, Sense, Source, add_grouped_constrs, prepare_constr_terms
+from ._models import Var
 
 
 @dataclass(slots=True, frozen=True, repr=False, eq=False)
@@ -24,7 +25,7 @@ class GroupedExpr:
         rows: pl.DataFrame | None = None,
         *,
         sense: Sense | pl.Series | pl.Expr,
-        rhs: IntoColumn = 0.0,
+        rhs: IntoColumn | Var = 0.0,
         name: str | pl.Expr | None = None,
         drop_empty: bool = True,
         idx: str = "idx",

@@ -18,6 +18,7 @@ from polarobi._api import (
     set_objective,
 )
 from polarobi._grouped import GroupedExpr, sum
+from polarobi._models import Var, var
 
 _library.bind()
 
@@ -32,9 +33,11 @@ __all__ = [
     "Sense",
     "Source",
     "VType",
+    "Var",
     "add_constr",
     "add_constrs",
     "add_var",
     "set_objective",
     "sum",
+    "var",
 ]

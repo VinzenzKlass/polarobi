@@ -7,6 +7,7 @@ import polars as pl
 from polarobi import _api
 from polarobi._api import IntoColumn, Sense, VType
 from polarobi._grouped import GroupedExpr, sum
+from polarobi._models import Var
 
 
 @pl.api.register_dataframe_namespace("grb")
@@ -92,7 +93,7 @@ class GurobiFrame:
         *,
         by: str | Sequence[str],
         sense: Sense | pl.Series | pl.Expr,
-        rhs: IntoColumn = 0.0,
+        rhs: IntoColumn | Var = 0.0,
         name: str | pl.Expr | None = None,
         var: str = "idx",
         coef: IntoColumn = 1.0,
@@ -108,7 +109,8 @@ class GurobiFrame:
         :param by: Columns to use as keys for grouping terms into constraints.
         :param sense: Constraint sense: `<` or `<=` (less than or equal), `>` or `>=`
             (greater than or equal), or `=` or `==` (equal).
-        :param rhs: Right-hand side for constraints.
+        :param rhs: Right-hand side for constraints. `polarobi.var(column, coef=1.0)` references
+            a variable in each row; its coefficient is evaluated against the rows frame.
         :param name: Name for constraints.
         :param var: Column name for variable indices in this frame.
         :param coef: Coefficient for each term.

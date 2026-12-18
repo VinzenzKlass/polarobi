@@ -5,8 +5,9 @@ import gurobipy as gp
 import polars as pl
 
 from . import _handles, _native
+from ._models import IntoColumn as IntoColumn
+from ._models import Var
 
-type IntoColumn = pl.Series | pl.Expr | str | float | int
 type Coef = IntoColumn
 type Sense = Literal["<", "<=", ">", ">=", "=", "=="]
 type Source = pl.DataFrame | tuple[pl.DataFrame, Coef] | tuple[pl.DataFrame, Coef, str]
@@ -23,7 +24,9 @@ _SENSE = {
 }
 _ROW = "__polarobi_row"
 _all = "__polarobi_all"
-_constr_columns = tuple(_ROW + column for column in ("vars", "coefs", "sense", "rhs", "name"))
+_constr_columns = tuple(
+    _ROW + column for column in ("vars", "coefs", "sense", "rhs", "name", "rhsvar", "rhscoef")
+)
 _INDEX_TYPES = (pl.Int32, pl.UInt32)
 # Names go to the native calls with their C terminator, which then read them in place.
 _NUL = "\0"
@@ -144,7 +147,7 @@ def add_constrs(
     *,
     by: str | Sequence[str],
     sense: Sense | pl.Series | pl.Expr,
-    rhs: IntoColumn = 0.0,
+    rhs: IntoColumn | Var = 0.0,
     name: str | pl.Expr | None = None,
     var: str = "idx",
     coef: IntoColumn = 1.0,
@@ -163,7 +166,8 @@ def add_constrs(
     :param by: Columns to use as keys for grouping terms into constraints.
     :param sense: Constraint sense: `<` or `<=` (less than or equal), `>` or `>=`
         (greater than or equal), or `=` or `==` (equal).
-    :param rhs: Right-hand side for constraints.
+    :param rhs: Right-hand side for constraints. `polarobi.var(column, coef=1.0)` references
+        a variable in each row; its coefficient is evaluated against the rows frame.
     :param name: Name for constraints.
     :param var: Column name for variable indices when `terms` is a single DataFrame.
     :param coef: Coefficient for each term when `terms` is a single DataFrame.
@@ -221,7 +225,7 @@ def add_grouped_constrs(
     *,
     by: Sequence[str],
     sense: Sense | pl.Series | pl.Expr,
-    rhs: IntoColumn = 0.0,
+    rhs: IntoColumn | Var = 0.0,
     name: str | pl.Expr | None = None,
     drop_empty: bool = True,
     idx: str = "idx",
@@ -245,7 +249,7 @@ def align_constr_rows(
     *,
     by: Sequence[str],
     sense: Sense | pl.Series | pl.Expr,
-    rhs: IntoColumn = 0.0,
+    rhs: IntoColumn | Var = 0.0,
     name: str | pl.Expr | None = None,
     drop_empty: bool = True,
 ) -> pl.DataFrame:
@@ -253,6 +257,7 @@ def align_constr_rows(
     vars_, coefs = _ROW + "vars", _ROW + "coefs"
     given = rows is not None
     if rows is None:
+        # Inferred row expressions see only keys, never the internal term lists.
         rows = grouped.select(*by)
     if conflicts := set(_constr_columns).intersection(rows.columns):
         raise ValueError(
@@ -262,13 +267,24 @@ def align_constr_rows(
     # are then dropped along with rows that have no terms. gurobipy turns a -0.0 bound into 0.0
     # (polars simplifies `x + 0.0` to `x`, so that does not work here).
     names = _names(rows, name, by)
-    bound = _column(rows, rhs, pl.Float64)
+    senses = _sense(rows, sense)
+    if isinstance(rhs, Var):
+        rhs_index = rows.get_column(rhs.column)
+        if not rhs_index.dtype.is_integer():
+            raise TypeError("RHS variable indices must have an integer dtype")
+        rows = rows.with_columns(
+            rhs_index.cast(pl.Int32).alias(_ROW + "rhsvar"),
+            (-_column(rows, rhs.coef, pl.Float64)).alias(_ROW + "rhscoef"),
+        )
+        bound = _column(rows, 0.0, pl.Float64)
+    else:
+        bound = _column(rows, rhs, pl.Float64)
     rows = rows.with_columns(
         bound.to_frame()
         .select(pl.when(bound == 0).then(0.0).otherwise(bound))
         .to_series()
         .alias(_ROW + "rhs"),
-        _sense(rows, sense).alias(_ROW + "sense"),
+        senses.alias(_ROW + "sense"),
         *([] if names is None else [names.alias(_ROW + "name")]),
     )
     if given:
@@ -285,6 +301,14 @@ def align_constr_rows(
             rows = rows.with_columns(pl.col(vars_).fill_null([]), pl.col(coefs).fill_null([]))
     else:
         rows = rows.with_columns(grouped.get_column(vars_), grouped.get_column(coefs))
+    if isinstance(rhs, Var):
+        # Append after LHS alignment: repeated rows retain their own RHS and empty-row policy.
+        rows = rows.with_columns(
+            pl.concat_list(pl.col(vars_).cast(pl.List(pl.Int32)), pl.col(_ROW + "rhsvar")).alias(
+                vars_
+            ),
+            pl.concat_list(pl.col(coefs), pl.col(_ROW + "rhscoef")).alias(coefs),
+        )
     return rows
 
 
