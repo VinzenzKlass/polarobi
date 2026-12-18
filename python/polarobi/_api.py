@@ -21,6 +21,7 @@ _SENSE = {
     "==": ord("="),
 }
 _ROW = "__polarobi_row"
+_all = "__polarobi_all"
 _constr_columns = tuple(_ROW + column for column in ("vars", "coefs", "sense", "rhs", "name"))
 _INDEX_TYPES = (pl.Int32, pl.UInt32)
 # Names go to the native calls with their C terminator, which then read them in place.
@@ -170,23 +171,10 @@ def add_constrs(
     :return: DataFrame with added constraints.
     """
     by = (by,) if isinstance(by, str) else tuple(by)
-    if not by:
-        if rows is not None:
-            raise ValueError("rows need key columns: pass `by`")
-        name = pl.lit(name) if isinstance(name, str) else name
     grouped = prepare_constr_terms(terms, by=by, coef=coef, var=var)
-    added = add_grouped_constrs(
-        model,
-        grouped,
-        rows,
-        by=by or ("__polarobi_all",),
-        sense=sense,
-        rhs=rhs,
-        name=name,
-        drop_empty=drop_empty,
-        idx=idx,
+    return add_grouped_constrs(
+        model, grouped, rows, by=by, sense=sense, rhs=rhs, name=name, drop_empty=drop_empty, idx=idx
     )
-    return added if by or idx == "__polarobi_all" else added.drop("__polarobi_all")
 
 
 def _group_terms(
@@ -221,8 +209,8 @@ def prepare_constr_terms(
         terms = _concat_sources(sources, by)
         var, coef = _ROW + "var", _ROW + "coef"
     if not by:
-        terms = terms.with_columns(pl.lit(True).alias("__polarobi_all"))
-    return _group_terms(terms, by or ("__polarobi_all",), var, coef)
+        terms = terms.with_columns(pl.lit(True).alias(_all))
+    return _group_terms(terms, by or (_all,), var, coef)
 
 
 def add_grouped_constrs(
@@ -238,10 +226,16 @@ def add_grouped_constrs(
     idx: str = "idx",
 ) -> pl.DataFrame:
     """Align a prepared terms frame and insert it through the shared native call."""
+    if not by:
+        if rows is not None:
+            raise ValueError("rows need key columns: pass `by`")
+        name = pl.lit(name) if isinstance(name, str) else name
     aligned = align_constr_rows(
-        grouped, rows, by=by, sense=sense, rhs=rhs, name=name, drop_empty=drop_empty
+        grouped, rows, by=by or (_all,), sense=sense, rhs=rhs, name=name, drop_empty=drop_empty
     )
-    return insert_constr_rows(model, aligned, idx=idx)
+    added = insert_constr_rows(model, aligned, idx=idx)
+    # A requested index with the synthetic key's name replaces that key and must be kept.
+    return added if by or idx == _all else added.drop(_all)
 
 
 def align_constr_rows(
