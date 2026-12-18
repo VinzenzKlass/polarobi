@@ -22,6 +22,7 @@ _SENSE = {
     "==": ord("="),
 }
 _ROW = "__polarobi_row"
+_constr_columns = tuple(_ROW + column for column in ("vars", "coefs", "sense", "rhs", "name"))
 _INDEX_TYPES = (pl.Int32, pl.UInt32)
 # Names go to the native calls with their C terminator, which then read them in place.
 _NUL = "\0"
@@ -255,14 +256,14 @@ def align_constr_rows(
     drop_empty: bool = True,
 ) -> pl.DataFrame:
     """Evaluate row inputs before attaching grouped lists; never modify a model."""
-    if rows is not None and _ROW + "group" in rows.columns:
-        raise ValueError(
-            "rows must not contain the reserved cache index column '__polarobi_rowgroup'"
-        )
     vars_, coefs = _ROW + "vars", _ROW + "coefs"
     given = rows is not None
     if rows is None:
         rows = grouped.select(*by)
+    if conflicts := set(_constr_columns).intersection(rows.columns):
+        raise ValueError(
+            "rows must not contain reserved constraint columns: " + ", ".join(sorted(conflicts))
+        )
     # Per-row inputs are evaluated against `rows` as given, so a Series lines up with it, and
     # are then dropped along with rows that have no terms. gurobipy turns a -0.0 bound into 0.0
     # (polars simplifies `x + 0.0` to `x`, so that does not work here).
@@ -308,7 +309,7 @@ def insert_constr_rows(model: gp.Model, rows: pl.DataFrame, *, idx: str = "idx")
         **_handles.target(model, "constr"),
     )
     _handles.added(model, "constr", n)
-    hidden = [c for c in rows.columns if c.startswith(_ROW)]
+    hidden = [c for c in _constr_columns if c in rows.columns]
     return rows.drop(hidden).with_columns(_index(start, n).alias(idx))
 
 
