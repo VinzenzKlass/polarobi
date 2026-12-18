@@ -140,17 +140,14 @@ def test_invalid_inputs(models: tuple[gp.Model, gp.Model]) -> None:
 def test_grouping_without_model() -> None:
     terms = pl.DataFrame({"k": ["b", "a", "b"], "idx": [0, 1, 2], "q": [2, 3, 4]})
     expr = grb(terms).sum(by="k", coef="q")
-    assert expr._grouped.to_dict(as_series=False) == {
+    assert _cached_frame(expr).to_dict(as_series=False) == {
         "k": ["b", "a"],
         "__polarobi_rowvars": [[0, 2], [1]],
         "__polarobi_rowcoefs": [[2.0, 4.0], [3.0]],
     }
     sources: tuple[polarobi.Source, ...] = (terms, (terms, -pl.col("q")))
     combined = polarobi.sum(sources, by="k")
-    assert combined._grouped["__polarobi_rowcoefs"].to_list() == [
-        [1.0, 1.0, -2.0, -4.0],
-        [1.0, -3.0],
-    ]
+    assert _cached_frame(combined)["__polarobi_rowcoefs"].to_list() == [[-1.0, -3.0], [-2.0]]
     with pytest.raises(ValueError, match="at least one source"):
         polarobi.sum((), by="k")
 
@@ -159,7 +156,7 @@ def test_grouping_snapshots_coefficients() -> None:
     terms = pl.DataFrame({"k": [1, 1], "idx": [0, 1], "q": [2, 3]})
     expr = grb(terms).sum(by="k", coef="q")
     terms.replace_column(2, pl.Series("q", [9, 9]))
-    assert expr._grouped["__polarobi_rowcoefs"].to_list() == [[2.0, 3.0]]
+    assert _cached_frame(expr)["__polarobi_rowcoefs"].to_list() == [[2.0, 3.0]]
 
 
 @pytest.mark.parametrize("namespace", [True, False])
@@ -170,7 +167,7 @@ def test_unkeyed_selector_uses_original_frame(namespace: bool) -> None:
         if namespace
         else polarobi.sum(terms, by=(), coef=pl.last())
     )
-    assert expr._grouped["__polarobi_rowcoefs"].to_list() == [[2.0, 3.0]]
+    assert _cached_frame(expr)["__polarobi_rowcoefs"].to_list() == [[2.0, 3.0]]
 
 
 @pytest.mark.parametrize("empty", [True, False])
@@ -185,6 +182,7 @@ def test_unkeyed_index_column_without_solver(
     model._constrs = [None] * 3
     native = Mock()
     monkeypatch.setattr(_native, "add_constrs", native)
+    monkeypatch.setattr(_native, "add_cached_constrs", _cached_call)
     monkeypatch.setattr(_handles, "target", Mock(return_value={}))
     monkeypatch.setattr(_handles, "added", Mock())
     terms = pl.DataFrame({"idx": [0, 1], "quantity": [2.0, 3.0]})
@@ -221,6 +219,7 @@ def test_cached_insertion_without_solver(monkeypatch: pytest.MonkeyPatch, drop_e
         raise AssertionError("cached insertion must not regroup")
 
     monkeypatch.setattr(_native, "add_constrs", add_native)
+    monkeypatch.setattr(_native, "add_cached_constrs", _cached_call)
     monkeypatch.setattr(_handles, "target", Mock(return_value={}))
     monkeypatch.setattr(_handles, "added", Mock())
     terms = pl.DataFrame({"k": ["b", None, "b", "a"], "idx": [0, 1, 2, 2]})
@@ -255,6 +254,7 @@ def test_harness_cached_route_without_solver(spec: AddConstrs) -> None:
     results: list[pl.DataFrame] = []
     with (
         patch.object(_native, "add_constrs") as native,
+        patch.object(_native, "add_cached_constrs", _cached_call),
         patch.object(_handles, "target", return_value={}),
         patch.object(_handles, "added"),
     ):
@@ -269,9 +269,92 @@ def test_harness_cached_route_without_solver(spec: AddConstrs) -> None:
             )
         assert_frame_equal(*results)
         first, second = native.call_args_list
-        for left, right in zip(first.args[1:5], second.args[1:5], strict=True):
+        expected_vars: list[list[int]] = []
+        expected_coefs: list[list[float]] = []
+        for indices, coefs in zip(first.args[1], first.args[2], strict=True):
+            merged: dict[int, float] = {}
+            for index, coef in zip(indices, coefs, strict=True):
+                merged[index] = merged[index] + coef if index in merged else coef
+            expected_vars.append(list(merged))
+            expected_coefs.append(list(merged.values()))
+        assert second.args[1].to_list() == expected_vars
+        assert second.args[2].to_list() == expected_coefs
+        for left, right in zip(first.args[3:5], second.args[3:5], strict=True):
             assert_series_equal(cast(pl.Series, left), cast(pl.Series, right))
         if first.kwargs["names"] is None:
             assert second.kwargs["names"] is None
         else:
             assert_series_equal(first.kwargs["names"], second.kwargs["names"])
+
+
+@pytest.mark.parametrize(
+    ("index", "coefficient", "expected"),
+    [
+        (7, 1.0, gp.GurobiError),
+        (-1, 1.0, gp.GurobiError),
+        (None, 1.0, ValueError),
+        (0, None, ValueError),
+        (2**31, 1.0, ValueError),
+    ],
+)
+def test_native_cache_defers_unmatched_errors(
+    index: int | None, coefficient: float | None, expected: type[Exception]
+) -> None:
+    terms = pl.DataFrame(
+        {
+            "k": ["valid", "invalid"],
+            "idx": pl.Series([0, index], dtype=pl.UInt32 if index == 2**31 else pl.Int32),
+            "coef": [2.0, coefficient],
+        }
+    )
+    expr = grb(terms).sum(by="k", coef="coef")
+    groups = pl.Series([None, 0, 0], dtype=pl.UInt32)
+    indices, coefs = _cached_lists(expr._cache, groups, 1)
+    assert indices.to_list() == [[], [0], [0]]
+    assert coefs.to_list() == [[], [2.0], [2.0]]
+    with pytest.raises(expected):
+        expr._cache.export(pl.Series([1], dtype=pl.UInt32), 1)
+    with pytest.raises(ValueError, match="cached group index"):
+        expr._cache.export(pl.Series([2], dtype=pl.UInt32), 1)
+
+
+def _cached_lists(
+    cache: _native.GroupedTerms, groups: pl.Series, n_vars: int
+) -> tuple[pl.Series, pl.Series]:
+    beg, ind, val = (pl.Series(array) for array in cache.export(groups, n_vars))
+    ends = (*beg.to_list()[1:], len(ind)) if len(beg) else ()
+    indices: list[list[int]] = []
+    coefficients: list[list[float]] = []
+    for start, end in zip(beg, ends, strict=True):
+        indices.append(ind.slice(start, end - start).to_list())
+        coefficients.append(val.slice(start, end - start).to_list())
+    return (
+        pl.Series("__polarobi_rowvars", indices, dtype=pl.List(pl.Int32)),
+        pl.Series("__polarobi_rowcoefs", coefficients, dtype=pl.List(pl.Float64)),
+    )
+
+
+def _cached_frame(expr: polarobi.GroupedExpr) -> pl.DataFrame:
+    indices, coefs = _cached_lists(expr._cache, expr._grouped["__polarobi_rowgroup"], 2**31 - 1)
+    return expr._grouped.drop("__polarobi_rowgroup").with_columns(indices, coefs)
+
+
+def _cached_call(
+    cmodel: object,
+    cache: _native.GroupedTerms,
+    groups: pl.Series,
+    sense: pl.Series,
+    rhs: pl.Series,
+    n_vars: int,
+    **kwargs: object,
+) -> None:
+    indices, coefs = _cached_lists(cache, groups, n_vars)
+    _native.add_constrs(
+        cmodel,
+        indices,
+        coefs,
+        sense,
+        rhs,
+        n_vars,
+        names=cast(pl.Series | None, kwargs.get("names")),
+    )

@@ -250,7 +250,7 @@ impl<'a> Lists<'a> {
         Self::of(name, dtype(col), col.chunks())
     }
 
-    fn of(name: &'a str, dtype: &'a DataType, chunks: &'a [ArrayRef]) -> PyResult<Self> {
+    pub(crate) fn of(name: &'a str, dtype: &'a DataType, chunks: &'a [ArrayRef]) -> PyResult<Self> {
         let chunks = checked(name, chunks, None)?;
         match dtype {
             DataType::LargeList(field) => Self::read::<i64>(name, field.data_type(), chunks),
@@ -327,6 +327,14 @@ impl<'a> Lists<'a> {
 
     pub fn f64s(&self) -> PyResult<Cow<'_, [f64]>> {
         f64s_of(self.name, self.item, &self.items, Some(self.nnz))
+    }
+
+    pub(crate) fn item_type(&self) -> &DataType {
+        self.item
+    }
+
+    pub(crate) fn items(&self) -> &[ArrayRef] {
+        &self.items
     }
 }
 

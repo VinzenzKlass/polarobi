@@ -224,6 +224,7 @@ def add_grouped_constrs(
     name: str | pl.Expr | None = None,
     drop_empty: bool = True,
     idx: str = "idx",
+    cache: _native.GroupedTerms | None = None,
 ) -> pl.DataFrame:
     _sync(model)
     vars_, coefs = _ROW + "vars", _ROW + "coefs"
@@ -253,19 +254,31 @@ def add_grouped_constrs(
             maintain_order="left",
             nulls_equal=True,
         )
-        if not drop_empty:
+        if not drop_empty and cache is None:
             rows = rows.with_columns(pl.col(vars_).fill_null([]), pl.col(coefs).fill_null([]))
     n, start = rows.height, len(model._constrs)
-    _native.add_constrs(
-        model._cmodel,
-        rows.get_column(vars_),
-        rows.get_column(coefs),
-        rows.get_column(_ROW + "sense"),
-        rows.get_column(_ROW + "rhs"),
-        len(model._internal_vars),
-        names=None if names is None else rows.get_column(_ROW + "name"),
-        **_handles.target(model, "constr"),
-    )
+    if cache is None:
+        _native.add_constrs(
+            model._cmodel,
+            rows.get_column(vars_),
+            rows.get_column(coefs),
+            rows.get_column(_ROW + "sense"),
+            rows.get_column(_ROW + "rhs"),
+            len(model._internal_vars),
+            names=None if names is None else rows.get_column(_ROW + "name"),
+            **_handles.target(model, "constr"),
+        )
+    else:
+        _native.add_cached_constrs(
+            model._cmodel,
+            cache,
+            rows.get_column(_ROW + "group"),
+            rows.get_column(_ROW + "sense"),
+            rows.get_column(_ROW + "rhs"),
+            len(model._internal_vars),
+            names=None if names is None else rows.get_column(_ROW + "name"),
+            **_handles.target(model, "constr"),
+        )
     _handles.added(model, "constr", n)
     hidden = [c for c in rows.columns if c.startswith(_ROW)]
     return rows.drop(hidden).with_columns(_index(start, n).alias(idx))

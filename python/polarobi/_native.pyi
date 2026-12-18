@@ -26,6 +26,26 @@ def add_constrs(
     cls: type[Any] | None = None,
 ) -> None: ...
 
+class GroupedTerms:
+    """Immutable Rust-owned CSR buffers, prepared once from Arrow terms."""
+
+    def export(
+        self, groups: pl.Series, n_vars: int
+    ) -> tuple[ArrowArray, ArrowArray, ArrowArray]: ...
+
+def prepare_sum(vars: pl.Series, coefs: pl.Series) -> GroupedTerms: ...
+def add_cached_constrs(
+    cmodel: Any,
+    cache: GroupedTerms,
+    groups: pl.Series,
+    sense: pl.Series,
+    rhs: pl.Series,
+    n_vars: int,
+    names: pl.Series | None = None,
+    pool: list[Any] | None = None,
+    cls: type[Any] | None = None,
+) -> None: ...
+
 class ArrowArray:
     """An Arrow array exported through the Arrow PyCapsule interface."""
 
