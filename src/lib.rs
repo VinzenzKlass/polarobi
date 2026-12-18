@@ -5,7 +5,6 @@ mod gurobi;
 mod handles;
 #[doc(hidden)]
 pub mod model;
-mod rhs;
 
 use pyo3::prelude::*;
 

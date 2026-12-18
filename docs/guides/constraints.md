@@ -137,6 +137,46 @@ is the same as `grb(df).add_constrs(model, ..., coef=c, var=v)`.
     too and are converted once.
 
 
+## Reusable Grouped Sums
+
+When several constraint families use the same left-hand side, group the terms once with `sum`:
+
+```python
+factories = pl.DataFrame(
+    {"factory": ["f1", "f2"], "capacity": [50.0, 80.0], "minimum": [10.0, 20.0]}
+)
+load = grb(x).sum(by="factory", coef="quantity")
+upper = load.add_constrs(model, factories, sense="<=", rhs="capacity", name="capacity")
+lower = load.add_constrs(model, factories, sense=">=", rhs="minimum", name="minimum")
+```
+
+For several variable families, `polarobi.sum` accepts the same term sources as `polarobi.add_constrs`:
+
+```python
+import polarobi
+
+load = polarobi.sum([(x_dist, "quantity"), (x_stock, "quantity")], by="factory")
+load.add_constrs(model, factories, sense="<=", rhs="capacity")
+```
+
+Both return a `GroupedExpr` backed by an ordinary Polars frame of grouping keys and per-key
+variable/coefficient list columns, not Python expressions per constraint. Polars evaluates
+coefficients and groups terms once; `by`, `coef` and `var` are fixed at creation. No model is
+modified until `add_constrs` is called. Ordinary and cached constraints share term preparation,
+row alignment and insertion helpers, with no Python loop per row or term. Cached insertion skips
+regrouping and uses the existing native `add_constrs` call, which reads the Arrow lists and merges
+repeated variables left to right on each insertion. Each call adds a new family with the same row
+alignment, naming, repeated-key and `drop_empty` behavior as `add_constrs`.
+Explicit rows must not contain the reserved cache-index column `__polarobi_rowgroup`; such
+inputs are rejected before any model update or insertion.
+Omit `rows` to use keys in order of first appearance. `by=()` sums all terms into one constraint, takes
+no explicit rows frame and uses a plain name; empty terms produce no constraints.
+
+The cached variable indices belong to their original model. Do not use the expression with another
+model or after removing variables, which shifts indices. This API does not create gurobipy `LinExpr`
+objects and does not support expression arithmetic or comparisons.
+
+
 ## Rows
 
 Without a rows frame, there is one constraint per distinct key in the terms, in order of first appearance.

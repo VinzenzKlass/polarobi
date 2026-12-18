@@ -6,6 +6,7 @@ https://vinzenzklass.github.io/polarobi/
 
 from polarobi import _library
 from polarobi._api import Coef, IntoColumn, Sense, Source, VType, add_constr, add_constrs, add_var
+from polarobi._grouped import GroupedExpr, sum
 from polarobi._models import Var, var
 
 _library.bind()
@@ -15,6 +16,7 @@ from polarobi._namespace import GurobiFrame  # noqa: E402 - importing registers 
 __all__ = [
     "Coef",
     "GurobiFrame",
+    "GroupedExpr",
     "IntoColumn",
     "Sense",
     "Source",
@@ -23,5 +25,6 @@ __all__ = [
     "add_constr",
     "add_constrs",
     "add_var",
+    "sum",
     "var",
 ]
