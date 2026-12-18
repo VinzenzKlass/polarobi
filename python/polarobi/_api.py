@@ -252,9 +252,8 @@ def set_objective(
     including pending additions after syncing pending deletions. Boolean, string, temporal,
     decimal and nested index dtypes are rejected. Each source's indices are checked before casting;
     coefficients are evaluated against the original source without changing its column dtypes.
-    Arrow columns go directly to Rust, which validates indices, sums repeated coefficients and
-    replaces the objective through Gurobi's C API without Python variable handles or linear
-    expressions.
+    Polars validates and combines the terms into a dense Arrow objective column. Rust replaces
+    the objective through Gurobi's C API without Python variable handles or linear expressions.
 
     :param model: The Gurobi model whose objective to replace.
     :param terms: Objective terms as one DataFrame or multiple term sources.
@@ -271,25 +270,45 @@ def set_objective(
     sources: Sequence[Source] = ((terms, coef, var),) if isinstance(terms, pl.DataFrame) else terms
     if not sources:
         raise ValueError("terms must contain at least one source")
-    columns: list[tuple[pl.Series, pl.Series]] = []
+    nvars = len(model._internal_vars)
+    frames: list[pl.DataFrame] = []
     for i, source in enumerate(sources):
         frame, source_coef, source_var = _unpack_source(source, i)
         if not frame.height:
             continue
-        # Keep original index dtypes for Rust validation and original arithmetic for coefficients.
         indices = frame.get_column(source_var)
-        # Null/128-bit Arrow exports need normalization. Preserve nulls; oversized integers become
-        # nulls, which native validation rejects. Float16 widens exactly for the native reader.
-        if indices.dtype == pl.Null or indices.dtype == pl.Int128 or indices.dtype == pl.UInt128:
-            indices = indices.cast(pl.Int64, strict=False)
-        elif indices.dtype == pl.Float16:
-            indices = indices.cast(pl.Float32)
-        columns.append((indices, _column(frame, source_coef, pl.Float64)))
+        if not (indices.dtype.is_integer() or indices.dtype.is_float()):
+            raise ValueError("objective variable indices must refer to variables in the model")
+        # Valid Gurobi indices fit Int32, so Float64 represents all valid integers exactly and
+        # avoids narrow-dtype bounds overflow, while rejecting fractional or oversized inputs.
+        numeric = indices.cast(pl.Float64)
+        valid = (
+            numeric.is_finite() & (numeric >= 0) & (numeric < nvars) & (numeric == numeric.floor())
+        )
+        if not valid.fill_null(False).all():
+            raise ValueError("objective variable indices must refer to variables in the model")
+        coefficients = _column(frame, source_coef, pl.Float64)
+        if not coefficients.is_finite().fill_null(False).all():
+            raise ValueError("objective coefficients and their sums must be finite")
+        # Evaluate coefficients on the original frame, never on converted indices.
+        frames.append(
+            pl.DataFrame({"idx": _column(frame, source_var, pl.Int32), "coef": coefficients})
+        )
+    objective = pl.repeat(0.0, nvars, eager=True)
+    if frames:
+        grouped = (
+            pl.concat(frames)
+            .lazy()
+            .group_by("idx", maintain_order=True)
+            # A cumulative sum retains left-to-right arithmetic, unlike a parallel reduction.
+            .agg(coef=pl.col("coef").cum_sum().last())
+            .collect()
+        )
+        if not grouped.get_column("coef").is_finite().all():
+            raise ValueError("objective coefficients and their sums must be finite")
+        objective = objective.scatter(grouped.get_column("idx"), grouped.get_column("coef"))
     _native.set_objective(
-        model._cmodel,
-        columns,
-        len(model._internal_vars),
-        gp.GRB.MAXIMIZE if sense == "max" else gp.GRB.MINIMIZE,
+        model._cmodel, objective, gp.GRB.MAXIMIZE if sense == "max" else gp.GRB.MINIMIZE
     )
 
 
