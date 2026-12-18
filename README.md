@@ -1,13 +1,11 @@
 # polarobi
 
-> [!WARNING]
-> polarobi is unstable and experimental. Its API may change without notice, and it builds on private
-> internals of `gurobipy`. Use it for production models only if you can verify the result, for example by
-> comparing the model's Fingerprint with a model built another way, or if you have other strong guarantees
-> that the model is correct.
-
 Build gurobipy models from polars frames. Columns go from Arrow memory into the Gurobi C API in
 one call per variable or constraint family, while the model stays fully usable through gurobipy.
+
+Randomized tests compare models built with polarobi and gurobipy, including coefficients, names,
+ordering and MPS output. See [Equivalence with gurobipy](docs/concepts/equivalence.md) for the
+guarantees and known differences.
 
 ```python
 import gurobipy as gp

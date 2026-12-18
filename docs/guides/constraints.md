@@ -252,9 +252,9 @@ A variable may appear more than once in the terms of a constraint. Its coefficie
 in the order of the terms frame, and Gurobi drops results that are zero or so small that they are numerically zero,
 as it does for gurobipy's expressions.
 
-gurobipy sums repeats too, but in the order of an unstable sort that depends on the row's other terms. Where a sum
-depends on its order, the last bit of the coefficient can therefore differ from a row built with gurobipy.
-polarobi's order is fixed and the same on every platform.
+gurobipy may sum repeats in a different order. When large terms cancel, a coefficient can be zero in one
+model and nonzero in the other. For [exact agreement](../concepts/equivalence.md#where-polarobi-differs),
+give both implementations the same single coefficient per variable per constraint.
 
 
 ## Names

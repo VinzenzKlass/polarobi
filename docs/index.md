@@ -66,8 +66,8 @@ See [Type Checking](installation.md#type-checking) for why.
   constraints takes a fraction of the time of the equivalent gurobipy loops.
 - **Fully gurobipy compatible**: Every element is a registered gurobipy handle. `getVars`, `getVarByName`, mixed
   expressions, `remove` and `copy` all work, before and after `update()`.
-- **Identical models**: polarobi builds exactly the model gurobipy builds, down to names, signed zeros and
-  `Fingerprint`, checked by a property-based [equivalence harness](concepts/equivalence.md).
+- **Tested against gurobipy**: Randomized tests check [model equivalence](concepts/equivalence.md),
+  down to names, signed zeros and `Fingerprint`.
 - **Deterministic**: Constraint and term order follow your frames, so equal inputs build identical models.
 
 ---
