@@ -22,7 +22,9 @@ _SENSE = {
     "==": ord("="),
 }
 _ROW = "__polarobi_row"
-_constr_columns = tuple(_ROW + column for column in ("vars", "coefs", "sense", "rhs", "name"))
+_constr_columns = tuple(
+    _ROW + column for column in ("vars", "coefs", "sense", "rhs", "name", "rhsvar", "rhscoef")
+)
 _INDEX_TYPES = (pl.Int32, pl.UInt32)
 # Names go to the native calls with their C terminator, which then read them in place.
 _NUL = "\0"
@@ -501,7 +503,7 @@ def _key_text(column: str, dtype: pl.DataType) -> pl.Expr:
     """A key as gurobipy writes it into names: `str()` of the Python value."""
     value = pl.col(column)
     if dtype == pl.Null:
-        return pl.lit("None")
+        return value.cast(pl.String).fill_null("None")
     if dtype == pl.Boolean:
         text = pl.when(value).then(pl.lit("True")).otherwise(pl.lit("False"))
     elif dtype.is_integer() or isinstance(dtype, (pl.String, pl.Date)):

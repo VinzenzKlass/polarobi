@@ -17,12 +17,14 @@ from polarobi import _handles, _native
 @pytest.mark.parametrize("drop_empty", (False, True))
 @pytest.mark.parametrize("empty_terms", (False, True))
 @pytest.mark.parametrize("rhs_dtype", (pl.Int64, pl.UInt32))
+@pytest.mark.parametrize("cached", (False, True))
 def test_variable_rhs_prepared_rows(
     monkeypatch: pytest.MonkeyPatch,
     module_api: bool,
     drop_empty: bool,
     empty_terms: bool,
     rhs_dtype: type[pl.Int64] | type[pl.UInt32],
+    cached: bool,
 ) -> None:
     """Check row assembly without needing a licensed Gurobi environment."""
     calls: list[pl.DataFrame] = []
@@ -34,26 +36,11 @@ def test_variable_rhs_prepared_rows(
         sense: pl.Series,
         rhs: pl.Series,
         num_vars: int,
-        *,
-        rhs_var: pl.Series | None = None,
-        rhs_coef: pl.Series | None = None,
         **kwargs: object,
     ) -> None:
-        assert vars_.dtype in (pl.List(pl.Int32), pl.List(pl.UInt32))
+        assert vars_.dtype == pl.List(pl.Int32)
         assert coefs.dtype == pl.List(pl.Float64)
-        assert rhs_var is not None and rhs_coef is not None
-        calls.append(
-            pl.DataFrame(
-                {
-                    "vars": vars_,
-                    "coefs": coefs,
-                    "sense": sense,
-                    "rhs": rhs,
-                    "rhs_var": rhs_var,
-                    "rhs_coef": rhs_coef,
-                }
-            )
-        )
+        calls.append(pl.DataFrame({"vars": vars_, "coefs": coefs, "sense": sense, "rhs": rhs}))
 
     def target(model: gp.Model, kind: str) -> dict[str, object]:
         return {}
@@ -81,7 +68,18 @@ def test_variable_rhs_prepared_rows(
         schema_overrides={"y_idx": rhs_dtype},
     )
     rhs = polarobi.var("y_idx", coef=rows.get_column("moq"))
-    if module_api:
+    if cached:
+        expr = (
+            polarobi.sum((terms, (terms, 2.0)), by="key")
+            if module_api
+            else grb(terms).sum(by="key")
+        )
+        result = expr.add_constrs(model, rows, sense=">=", rhs=rhs, drop_empty=drop_empty)
+        # A second family must not mutate the cached LHS lists or append the RHS twice.
+        assert expr.add_constrs(model, rows, sense=">=", rhs=rhs, drop_empty=drop_empty).equals(
+            result
+        )
+    elif module_api:
         result = polarobi.add_constrs(
             model, (terms, (terms, 2.0)), rows, by="key", sense=">=", rhs=rhs, drop_empty=drop_empty
         )
@@ -92,18 +90,27 @@ def test_variable_rhs_prepared_rows(
     expected = [] if empty_terms and drop_empty else [0, 2, 3] if drop_empty else [0, 1, 2, 3]
     assert result.drop("idx").equals(rows[expected])
     assert result.get_column("idx").to_list() == list(range(len(expected)))
-    assert len(calls) == 1
+    assert len(calls) == (2 if cached else 1)
+    if cached:
+        assert calls[0].equals(calls[1])
     prepared = calls[0]
     lhs: tuple[list[int], ...] = ([], [], [], []) if empty_terms else ([0, 1], [], [2], [0, 1])
     assert prepared.get_column("vars").to_list() == [
-        lhs[i] * (2 if module_api else 1) for i in expected
+        lhs[i] * (2 if module_api else 1) + [rows.item(i, "y_idx")] for i in expected
     ]
     assert prepared.get_column("coefs").to_list() == [
-        [1.0] * len(lhs[i]) + ([2.0] * len(lhs[i]) if module_api else []) for i in expected
+        [1.0] * len(lhs[i]) + ([2.0] * len(lhs[i]) if module_api else []) + [-rows.item(i, "moq")]
+        for i in expected
     ]
     assert prepared.get_column("rhs").to_list() == [0.0] * len(expected)
-    assert prepared.get_column("rhs_var").to_list() == rows[expected].get_column("y_idx").to_list()
-    assert prepared.get_column("rhs_coef").to_list() == rows[expected].get_column("moq").to_list()
+
+
+@pytest.mark.parametrize("column", ("__polarobi_rowrhsvar", "__polarobi_rowrhscoef"))
+def test_rhs_reserved_columns_model_free(column: str) -> None:
+    expr = grb(pl.DataFrame({"key": ["a"], "idx": [0]})).sum(by="key")
+    rows = pl.DataFrame({"key": ["a"], "y_idx": [1], column: [2]})
+    with pytest.raises(ValueError, match="reserved constraint columns"):
+        expr.add_constrs(cast(gp.Model, object()), rows, sense="<=", rhs=polarobi.var("y_idx"))
 
 
 @pytest.mark.parametrize("module_api", (False, True))
@@ -144,22 +151,9 @@ def test_variable_rhs_original_rows_selectors_model_free(
         num_vars: int,
         *,
         names: pl.Series | None,
-        rhs_var: pl.Series | None,
-        rhs_coef: pl.Series | None,
     ) -> None:
-        assert names is not None and rhs_var is not None and rhs_coef is not None
-        calls.append(
-            pl.DataFrame(
-                {
-                    "vars": vars_,
-                    "coefs": coefs,
-                    "sense": sense,
-                    "names": names,
-                    "rhs_var": rhs_var,
-                    "rhs_coef": rhs_coef,
-                }
-            )
-        )
+        assert names is not None
+        calls.append(pl.DataFrame({"vars": vars_, "coefs": coefs, "sense": sense, "names": names}))
 
     def target(model: gp.Model, kind: str) -> dict[str, object]:
         return {}
@@ -200,10 +194,8 @@ def test_variable_rhs_original_rows_selectors_model_free(
         result = grb(terms).add_constrs(model, rows, by="key", sense=sense, rhs=rhs, name=name)
     assert result.drop("idx").equals(rows)
     assert len(calls) == 1
-    assert calls[0].get_column("vars").to_list() == [[0], [0]]
-    assert calls[0].get_column("coefs").to_list() == [[1.0], [1.0]]
-    assert calls[0].get_column("rhs_var").to_list() == [1, 2]
-    assert calls[0].get_column("rhs_coef").to_list() == [1.0, 2.0]
+    assert calls[0].get_column("vars").to_list() == [[0, 1], [0, 2]]
+    assert calls[0].get_column("coefs").to_list() == [[1.0, -1.0], [1.0, -2.0]]
     assert calls[0].get_column("sense").to_list() == [ord(">"), ord("<")]
     assert calls[0].get_column("names").to_list() == [">=_name\0", "<=_name\0"]
 
@@ -225,22 +217,11 @@ def test_inferred_rows_selectors_model_free(
         num_vars: int,
         *,
         names: pl.Series | None,
-        rhs_var: pl.Series | None,
-        rhs_coef: pl.Series | None,
     ) -> None:
         assert names is not None
-        assert (rhs_var is not None) == variable_rhs
-        assert (rhs_coef is not None) == variable_rhs
         calls.append(
             pl.DataFrame(
                 {"vars": vars_, "coefs": coefs, "sense": sense, "rhs": rhs, "names": names}
-            ).with_columns(
-                pl.Series("rhs_var", [None] * sense.len())
-                if rhs_var is None
-                else rhs_var.alias("rhs_var"),
-                pl.Series("rhs_coef", [None] * sense.len())
-                if rhs_coef is None
-                else rhs_coef.alias("rhs_coef"),
             )
         )
 
@@ -279,11 +260,11 @@ def test_inferred_rows_selectors_model_free(
         result = grb(terms).add_constrs(model, by="y_idx", sense=sense, rhs=rhs, name=name)
     assert result.to_dict(as_series=False) == {"y_idx": [2, 1], "idx": [0, 1]}
     assert len(calls) == 1
-    assert calls[0].get_column("vars").to_list() == [[0, 0], [0]]
-    assert calls[0].get_column("coefs").to_list() == [[1.0, 1.0], [1.0]]
-    assert calls[0].get_column("rhs_var").to_list() == ([2, 1] if variable_rhs else [None, None])
-    assert calls[0].get_column("rhs_coef").to_list() == (
-        [2.0, 1.0] if variable_rhs else [None, None]
+    assert calls[0].get_column("vars").to_list() == (
+        [[0, 0, 2], [0, 1]] if variable_rhs else [[0, 0], [0]]
+    )
+    assert calls[0].get_column("coefs").to_list() == (
+        [[1.0, 1.0, -2.0], [1.0, -1.0]] if variable_rhs else [[1.0, 1.0], [1.0]]
     )
     assert calls[0].get_column("rhs").to_list() == ([0.0, 0.0] if variable_rhs else [2.0, 1.0])
     assert calls[0].get_column("sense").to_list() == [ord("<"), ord(">")]
