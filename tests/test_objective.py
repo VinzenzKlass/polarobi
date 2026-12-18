@@ -334,6 +334,21 @@ def test_objective_rejects_multiobjective_before_any_mutation(
     model.setObjective.assert_not_called()
 
 
+def test_objective_rejects_multiobjective_revealed_by_update(native_call: Mock) -> None:
+    model = _model(1)
+
+    def reveal_objectives() -> None:
+        model.IsMultiObj = 1
+        model.NumObj = 2
+
+    model.update.side_effect = reveal_objectives
+    with pytest.raises(ValueError, match="multi-objective"):
+        polarobi.set_objective(cast(gp.Model, model), pl.DataFrame({"idx": [0]}))
+    native_call.assert_not_called()
+    model.update.assert_called_once()
+    model.setObjective.assert_not_called()
+
+
 def _model(nvars: int) -> Mock:
     return Mock(
         IsMultiObj=0,

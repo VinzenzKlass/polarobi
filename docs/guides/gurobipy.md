@@ -92,7 +92,7 @@ String coefficients are literal column names, even names such as `^cost$` or `*`
 expression explicitly if you want expression or selector behavior.
 The default sense is `"max"`; use `"min"` to minimize. Each call replaces the entire objective, including old
 coefficients on variables omitted from the terms, the constant and quadratic terms. An empty frame clears it.
-The function leaves pending additions lazy, updating only if the model has pending deletions.
+The function calls `model.update()` before replacement to detect pending multi-objective changes.
 
 Coefficients are evaluated against each original source, before index conversion, so expressions retain the
 source's column dtypes and arithmetic. Non-empty sources accept non-null signed/unsigned integer indices or

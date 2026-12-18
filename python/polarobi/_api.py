@@ -247,7 +247,7 @@ def set_objective(
     their coefficients are summed. Variables not present in the terms get a zero coefficient.
     Previous constant and quadratic objective terms are removed. An empty frame clears the
     objective; zero-row sources are skipped, even if their index column has dtype Null.
-    Does not call `model.update()`, unless the model has pending deletions.
+    Calls `model.update()` before replacement so pending multi-objective changes can be detected.
 
     Non-empty sources require non-null signed/unsigned integer indices or finite, integer-valued
     floating-point indices. Every index must satisfy `0 <= index < number of model variables`,
@@ -270,7 +270,10 @@ def set_objective(
         raise ValueError('sense must be "max" or "min"')
     if model.IsMultiObj or model.NumObj > 1:
         raise ValueError("set_objective does not support multi-objective models")
-    _sync(model)
+    # Gurobi's objective-count attributes exclude pending changes until update.
+    model.update()
+    if model.IsMultiObj or model.NumObj > 1:
+        raise ValueError("set_objective does not support multi-objective models")
     sources: Sequence[Source] = ((terms, coef, var),) if isinstance(terms, pl.DataFrame) else terms
     if not sources:
         raise ValueError("terms must contain at least one source")
