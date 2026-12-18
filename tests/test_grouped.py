@@ -20,6 +20,13 @@ from tests.harness.compare import assert_identical
 from tests.harness.specs import AddConstrs
 
 
+@pytest.mark.parametrize("height", [0, 2])
+def test_null_key_names_without_solver(height: int) -> None:
+    rows = pl.DataFrame({"k": [None] * height})
+    names = _api._names(rows, "c", ("k",))
+    assert names is not None and names.to_list() == ["c[None]\0"] * height
+
+
 @pytest.fixture
 def models() -> Iterator[tuple[gp.Model, gp.Model]]:
     with gp.Env(params={"OutputFlag": 0}) as env:
