@@ -17,7 +17,7 @@ use pyo3_arrow::ffi::to_array_pycapsules;
 
 use crate::gurobi::{GrbModel, api};
 use crate::handles::{GurobiCall, with_handles};
-use crate::{columns, grouped, gurobi};
+use crate::{columns, gurobi};
 
 /// The `GRBmodel*` behind gurobipy's `Model._cmodel` capsule.
 fn model_ptr(cmodel: &Bound<'_, PyAny>) -> PyResult<*mut GrbModel> {
@@ -187,57 +187,6 @@ pub fn add_constrs(
     api.check(cmodel.py(), model, rc)
 }
 
-/// Insert selected rows from a Rust-owned cache, without importing or merging term arrays again.
-#[pyfunction]
-#[pyo3(signature = (cmodel, cache, groups, sense, rhs, n_vars, names=None, pool=None, cls=None))]
-#[allow(clippy::too_many_arguments)]
-pub fn add_cached_constrs(
-    cmodel: &Bound<'_, PyAny>,
-    cache: &grouped::GroupedTerms,
-    groups: PyChunkedArray,
-    sense: PyChunkedArray,
-    rhs: PyChunkedArray,
-    n_vars: usize,
-    names: Option<PyChunkedArray>,
-    pool: Option<&Bound<'_, PyList>>,
-    cls: Option<&Bound<'_, PyAny>>,
-) -> PyResult<()> {
-    let (api, model) = (api()?, model_ptr(cmodel)?);
-    let groups = grouped::groups(&groups)?;
-    let rows = cache
-        .select(&groups, n_vars)
-        .map_err(|e| e.error(cmodel.py(), n_vars))?;
-    let n = groups.len();
-    let n_constrs = c_int_len("constraints", n)?;
-    let sense = columns::chars("sense", &sense, Some(n))?;
-    let rhs = columns::f64s("rhs", &rhs, Some(n))?;
-    let names = names
-        .as_ref()
-        .map(|c| columns::cstrings("names", c, Some(n)))
-        .transpose()?;
-    let names = name_ptrs(&names);
-    // SAFETY: the model and all CSR, row-attribute and name buffers outlive this synchronous
-    // call. Row offsets and variable ranges were checked by the cache; no Python is accessed.
-    let call = || unsafe {
-        (api.xaddconstrs)(
-            model,
-            n_constrs,
-            rows.ind.len(),
-            rows.beg.as_ptr(),
-            rows.ind.as_ptr(),
-            rows.val.as_ptr(),
-            sense.as_ptr(),
-            rhs.as_ptr(),
-            names.map_or(ptr::null(), <[_]>::as_ptr),
-        )
-    };
-    // SAFETY: the closure only accesses the above borrowed buffers and model, and touches no
-    // Python. Neither the cache nor the model is mutated elsewhere until it returns.
-    let call = unsafe { GurobiCall::new(call) };
-    let rc = with_handles(cmodel, pool.zip(cls), n, call)?;
-    api.check(cmodel.py(), model, rc)
-}
-
 pub type Csr = (Vec<usize>, Vec<c_int>, Vec<f64>);
 
 /// Why a CSR cannot go to Gurobi.
@@ -381,13 +330,6 @@ where
 pub struct ArrowArray {
     field: FieldRef,
     array: ArrayRef,
-}
-
-impl ArrowArray {
-    pub(crate) fn new(name: &str, array: ArrayRef) -> Self {
-        let field = Arc::new(Field::new(name, array.data_type().clone(), false));
-        Self { field, array }
-    }
 }
 
 #[pymethods]

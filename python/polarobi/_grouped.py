@@ -4,13 +4,12 @@ from dataclasses import dataclass
 import gurobipy as gp
 import polars as pl
 
-from . import _native
-from ._api import IntoColumn, Sense, Source, add_grouped_constrs, group_sum
+from ._api import IntoColumn, Sense, Source, add_grouped_constrs, prepare_constr_terms
 
 
 @dataclass(slots=True, frozen=True, repr=False, eq=False)
 class GroupedExpr:
-    """Reusable linear sums backed by Rust-owned CSR buffers and a frame of grouping keys.
+    """Reusable linear sums backed by a Polars frame of grouped variable/coefficient lists.
 
     Create with `grb(frame).sum(...)` or `polarobi.sum(...)`. Variable indices belong to the
     model that created them; do not reuse them after removing variables or in another model.
@@ -18,7 +17,6 @@ class GroupedExpr:
 
     _grouped: pl.DataFrame
     _by: tuple[str, ...]
-    _cache: _native.GroupedTerms
 
     def add_constrs(
         self,
@@ -53,7 +51,6 @@ class GroupedExpr:
             name=name,
             drop_empty=drop_empty,
             idx=idx,
-            cache=self._cache,
         )
         # A requested index with the synthetic key's name replaces that key and must be kept.
         return added if self._by or idx == _all else added.drop(_all)
@@ -66,7 +63,7 @@ def sum(
     coef: IntoColumn = 1.0,
     var: str = "idx",
 ) -> GroupedExpr:
-    """Group linear terms and prepare Rust-owned CSR buffers once for reusable constraints.
+    """Group linear terms into reusable Polars list columns once.
 
     Sources are `frame`, `(frame, coef)` or `(frame, coef, var)`, as in `add_constrs`.
     `coef` and `var` apply only to a single frame. Coefficients are evaluated immediately
@@ -74,10 +71,8 @@ def sum(
     `by=()` sums all terms into one constraint, with a plain name and no explicit rows.
     """
     keys = (by,) if isinstance(by, str) else tuple(by)
-    grouped = group_sum(term_sources, keys, coef, var)
-    cache = _native.prepare_sum(grouped["__polarobi_rowvars"], grouped["__polarobi_rowcoefs"])
-    grouped = grouped.select(*(keys or (_all,)))
-    return GroupedExpr(grouped, keys, cache)
+    grouped = prepare_constr_terms(term_sources, by=keys, coef=coef, var=var)
+    return GroupedExpr(grouped, keys)
 
 
 _all = "__polarobi_all"

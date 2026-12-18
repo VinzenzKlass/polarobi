@@ -169,16 +169,24 @@ def add_constrs(
     :param idx: Column name for constraint indices.
     :return: DataFrame with added constraints.
     """
-    by = [by] if isinstance(by, str) else list(by)
-    if not isinstance(terms, pl.DataFrame):
-        # Each source is `frame`, `(frame, coef)` or `(frame, coef, var)`: one terms frame.
-        terms, var, coef = _concat_sources(terms, by), _ROW + "var", _ROW + "coef"
+    by = (by,) if isinstance(by, str) else tuple(by)
     if not by:
-        return _add_constr_over_all(model, terms, rows, sense, rhs, name, var, coef, idx)
-    grouped = _group_terms(terms, by, var, coef)
-    return add_grouped_constrs(
-        model, grouped, rows, by=by, sense=sense, rhs=rhs, name=name, drop_empty=drop_empty, idx=idx
+        if rows is not None:
+            raise ValueError("rows need key columns: pass `by`")
+        name = pl.lit(name) if isinstance(name, str) else name
+    grouped = prepare_constr_terms(terms, by=by, coef=coef, var=var)
+    added = add_grouped_constrs(
+        model,
+        grouped,
+        rows,
+        by=by or ("__polarobi_all",),
+        sense=sense,
+        rhs=rhs,
+        name=name,
+        drop_empty=drop_empty,
+        idx=idx,
     )
+    return added if by or idx == "__polarobi_all" else added.drop("__polarobi_all")
 
 
 def _group_terms(
@@ -195,10 +203,14 @@ def _group_terms(
     return terms.group_by(by, maintain_order=True).agg(vars_, coefs)
 
 
-def group_sum(
-    term_sources: pl.DataFrame | Sequence[Source], by: Sequence[str], coef: IntoColumn, var: str
+def prepare_constr_terms(
+    term_sources: pl.DataFrame | Sequence[Source],
+    *,
+    by: Sequence[str],
+    coef: IntoColumn = 1.0,
+    var: str = "idx",
 ) -> pl.DataFrame:
-    """Prepare cached term lists for the frame-backed grouped expression API."""
+    """Evaluate term inputs and group Arrow-backed variable/coefficient lists in key order."""
     if isinstance(term_sources, pl.DataFrame) and by:
         terms = term_sources
     else:
@@ -224,17 +236,33 @@ def add_grouped_constrs(
     name: str | pl.Expr | None = None,
     drop_empty: bool = True,
     idx: str = "idx",
-    cache: _native.GroupedTerms | None = None,
 ) -> pl.DataFrame:
-    if cache is not None and rows is not None and _ROW + "group" in rows.columns:
+    """Align a prepared terms frame and insert it through the shared native call."""
+    aligned = align_constr_rows(
+        grouped, rows, by=by, sense=sense, rhs=rhs, name=name, drop_empty=drop_empty
+    )
+    return insert_constr_rows(model, aligned, idx=idx)
+
+
+def align_constr_rows(
+    grouped: pl.DataFrame,
+    rows: pl.DataFrame | None = None,
+    *,
+    by: Sequence[str],
+    sense: Sense | pl.Series | pl.Expr,
+    rhs: IntoColumn = 0.0,
+    name: str | pl.Expr | None = None,
+    drop_empty: bool = True,
+) -> pl.DataFrame:
+    """Evaluate row inputs before attaching grouped lists; never modify a model."""
+    if rows is not None and _ROW + "group" in rows.columns:
         raise ValueError(
             "rows must not contain the reserved cache index column '__polarobi_rowgroup'"
         )
-    _sync(model)
     vars_, coefs = _ROW + "vars", _ROW + "coefs"
     given = rows is not None
     if rows is None:
-        rows = grouped
+        rows = grouped.select(*by)
     # Per-row inputs are evaluated against `rows` as given, so a Series lines up with it, and
     # are then dropped along with rows that have no terms. gurobipy turns a -0.0 bound into 0.0
     # (polars simplifies `x + 0.0` to `x`, so that does not work here).
@@ -248,12 +276,6 @@ def add_grouped_constrs(
         _sense(rows, sense).alias(_ROW + "sense"),
         *([] if names is None else [names.alias(_ROW + "name")]),
     )
-    if cache is not None:
-        # Row selectors see only the user's columns; attach the cache index afterwards.
-        if given:
-            grouped = grouped.with_row_index(_ROW + "group")
-        else:
-            rows = rows.with_row_index(_ROW + "group")
     if given:
         # Every row gets the lists of its key, so repeated keys get them again. A null key is a
         # key like any other.
@@ -264,31 +286,27 @@ def add_grouped_constrs(
             maintain_order="left",
             nulls_equal=True,
         )
-        if not drop_empty and cache is None:
+        if not drop_empty:
             rows = rows.with_columns(pl.col(vars_).fill_null([]), pl.col(coefs).fill_null([]))
-    n, start = rows.height, len(model._constrs)
-    if cache is None:
-        _native.add_constrs(
-            model._cmodel,
-            rows.get_column(vars_),
-            rows.get_column(coefs),
-            rows.get_column(_ROW + "sense"),
-            rows.get_column(_ROW + "rhs"),
-            len(model._internal_vars),
-            names=None if names is None else rows.get_column(_ROW + "name"),
-            **_handles.target(model, "constr"),
-        )
     else:
-        _native.add_cached_constrs(
-            model._cmodel,
-            cache,
-            rows.get_column(_ROW + "group"),
-            rows.get_column(_ROW + "sense"),
-            rows.get_column(_ROW + "rhs"),
-            len(model._internal_vars),
-            names=None if names is None else rows.get_column(_ROW + "name"),
-            **_handles.target(model, "constr"),
-        )
+        rows = rows.with_columns(grouped.get_column(vars_), grouped.get_column(coefs))
+    return rows
+
+
+def insert_constr_rows(model: gp.Model, rows: pl.DataFrame, *, idx: str = "idx") -> pl.DataFrame:
+    """Insert aligned Arrow list columns and register gurobipy handles in one native call."""
+    _sync(model)
+    n, start = rows.height, len(model._constrs)
+    _native.add_constrs(
+        model._cmodel,
+        rows.get_column(_ROW + "vars"),
+        rows.get_column(_ROW + "coefs"),
+        rows.get_column(_ROW + "sense"),
+        rows.get_column(_ROW + "rhs"),
+        len(model._internal_vars),
+        names=rows.get_column(_ROW + "name") if _ROW + "name" in rows.columns else None,
+        **_handles.target(model, "constr"),
+    )
     _handles.added(model, "constr", n)
     hidden = [c for c in rows.columns if c.startswith(_ROW)]
     return rows.drop(hidden).with_columns(_index(start, n).alias(idx))
@@ -387,30 +405,6 @@ def set_objective(
     _native.set_objective(
         model._cmodel, objective, gp.GRB.MAXIMIZE if sense == "max" else gp.GRB.MINIMIZE
     )
-
-
-def _add_constr_over_all(
-    model: gp.Model,
-    terms: pl.DataFrame,
-    rows: pl.DataFrame | None,
-    sense: Sense | pl.Series | pl.Expr,
-    rhs: IntoColumn,
-    name: str | pl.Expr | None,
-    var: str,
-    coef: IntoColumn,
-    idx: str,
-) -> pl.DataFrame:
-    """Without key columns, all terms form a single constraint."""
-    if rows is not None:
-        raise ValueError("rows need key columns: pass `by`")
-    key = "__polarobi_all"
-    terms = terms.with_columns(pl.lit(True).alias(key))
-    # A plain name, not `name[True]`, as gurobipy names a constraint without keys.
-    name = pl.lit(name) if isinstance(name, str) else name
-    added = add_constrs(
-        model, terms, by=key, sense=sense, rhs=rhs, name=name, var=var, coef=coef, idx=idx
-    )
-    return added.drop(key)
 
 
 def _concat_sources(sources: Sequence[Source], by: Sequence[str]) -> pl.DataFrame:
