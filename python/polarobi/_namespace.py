@@ -119,6 +119,42 @@ class GurobiFrame:
             idx=idx,
         )
 
+    def add_bounds(
+        self,
+        model: gp.Model,
+        rows: pl.DataFrame,
+        *,
+        by: str | Sequence[str],
+        lb: IntoColumn | None = None,
+        ub: IntoColumn | None = None,
+        active: str | None = None,
+        name: str | pl.Expr | None = None,
+        var: str = "idx",
+        coef: IntoColumn = 1.0,
+        drop_empty: bool = True,
+        idx: str = "idx",
+    ) -> pl.DataFrame:
+        """Add row bounds on grouped terms; see :func:`polarobi.add_bounds`.
+
+        Bounds are evaluated against `rows`. Optional `active` names its activation
+        variable-index column. Repeated keys retain separate bounds and activations.
+        Returns rows with `bound` (`lb` or `ub`) and constraint indices `idx`.
+        """
+        return _api.add_bounds(
+            model,
+            self._df,
+            rows,
+            by=by,
+            lb=lb,
+            ub=ub,
+            active=active,
+            name=name,
+            var=var,
+            coef=coef,
+            drop_empty=drop_empty,
+            idx=idx,
+        )
+
     def get(
         self,
         model: gp.Model,

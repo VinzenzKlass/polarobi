@@ -228,6 +228,121 @@ def add_constrs(
     return rows.drop(hidden).with_columns(_index(start, n).alias(idx))
 
 
+def add_bounds(
+    model: gp.Model,
+    terms: pl.DataFrame | Sequence[Source],
+    rows: pl.DataFrame,
+    *,
+    by: str | Sequence[str],
+    lb: IntoColumn | None = None,
+    ub: IntoColumn | None = None,
+    active: str | None = None,
+    name: str | pl.Expr | None = None,
+    var: str = "idx",
+    coef: IntoColumn = 1.0,
+    drop_empty: bool = True,
+    idx: str = "idx",
+) -> pl.DataFrame:
+    """Add `lb <= sum(coef * x[var]) <= ub` for each row.
+
+    With `active`, bounds multiply the variable indexed by that column of `rows`:
+    `lb * y <= sum(coef * x[var]) <= ub * y`. This is a linear formulation, not an
+    indicator constraint; callers normally use a binary activation variable.
+
+    :param model: The Gurobi model to add constraints to.
+    :param terms: DataFrame or sources (`frame`, `(frame, coef)` or `(frame, coef, var)`).
+    :param rows: Bounds and optional activation indices, one row per bounded expression.
+        Repeated keys create separate constraints with their own bounds and activation.
+    :param by: Nonempty key columns matching terms to rows.
+    :param lb: Lower bounds evaluated against rows; None omits lower constraints.
+    :param ub: Upper bounds evaluated against rows; None omits upper constraints.
+    :param active: Optional variable-index column in rows.
+    :param name: Constraint names; string prefixes get `_lb` and `_ub` suffixes.
+    :param var: Variable-index column for a single terms frame.
+    :param coef: Term coefficients for a single terms frame.
+    :param drop_empty: Drop rows with no matching expression terms, even with activation.
+    :param idx: Output constraint-index column.
+    :return: Rows with `bound` (`lb` or `ub`) and `idx`, lower constraints first.
+        Infinite lower/upper bounds in the unbounded direction are omitted.
+    """
+    by = (by,) if isinstance(by, str) else tuple(by)
+    if not by:
+        raise ValueError("rows need key columns: pass `by`")
+    if lb is None and ub is None:
+        raise ValueError("add_bounds needs at least one of lb or ub")
+    if "bound" in rows.columns or idx == "bound":
+        raise ValueError("'bound' is reserved for the bound side in add_bounds")
+    if not isinstance(terms, pl.DataFrame):
+        terms, var, coef = _concat_sources(terms, by), _ROW + "var", _ROW + "coef"
+    term_var, term_coef = _ROW + "var", _ROW + "coef"
+    terms = terms.select(
+        *by, pl.col(var).alias(term_var), _expr(coef).cast(pl.Float64).alias(term_coef)
+    )
+    if active is not None:
+        activation = _column(rows, pl.col(active), pl.Int32)
+        if activation.has_nulls():
+            raise ValueError("activation indices must not contain nulls")
+        rows = rows.with_columns(activation.alias(_ROW + "active"))
+    frames: list[pl.DataFrame] = []
+    for side, value, sense in (("lb", lb, ">="), ("ub", ub, "<=")):
+        if value is None:
+            continue
+        bounds = _column(rows, value, pl.Float64)
+        if bounds.has_nulls() or bounds.is_nan().any():
+            raise ValueError("bounds must not contain nulls or NaN")
+        names = _names(rows, f"{name}_{side}" if isinstance(name, str) else name, by)
+        frame = rows.with_columns(
+            bounds.alias(_ROW + "rhs"),
+            pl.lit(side).alias("bound"),
+            pl.lit(sense).alias(_ROW + "sense"),
+            *(() if names is None else (names.str.strip_suffix(_NUL).alias(_ROW + "name"),)),
+        )
+        frame = frame.filter(
+            pl.col(_ROW + "rhs") > -_INFINITY if side == "lb" else pl.col(_ROW + "rhs") < _INFINITY
+        )
+        frames.append(frame)
+    bounded = pl.concat(frames).with_row_index(_ROW)
+    if drop_empty:
+        bounded = bounded.join(
+            terms.select(by).unique(maintain_order=True),
+            on=by,
+            how="inner",
+            maintain_order="left",
+            nulls_equal=True,
+        )
+    expanded = (
+        bounded.select(_ROW, *by)
+        .join(terms, on=by, how="inner", maintain_order="left", nulls_equal=True)
+        .select(_ROW, term_var, term_coef)
+    )
+    if active is not None:
+        expanded = pl.concat(
+            (
+                expanded,
+                bounded.select(
+                    _ROW,
+                    pl.col(_ROW + "active").alias(term_var),
+                    (-pl.col(_ROW + "rhs")).alias(term_coef),
+                ),
+            ),
+            how="vertical_relaxed",
+        )
+        bounded = bounded.with_columns(pl.lit(0.0).alias(_ROW + "rhs"))
+    return add_constrs(
+        model,
+        expanded,
+        bounded,
+        by=_ROW,
+        sense=pl.col(_ROW + "sense"),
+        rhs=_ROW + "rhs",
+        name=None if name is None else pl.col(_ROW + "name"),
+        var=term_var,
+        coef=term_coef,
+        drop_empty=False,
+        idx=idx,
+    )
+
+
 def _add_constr_over_all(
     model: gp.Model,
     terms: pl.DataFrame,

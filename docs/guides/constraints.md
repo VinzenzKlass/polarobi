@@ -151,6 +151,49 @@ names are evaluated against the rows frame, and a Series lines up with the rows 
 rows are dropped.
 
 
+## Bounds and Activation
+
+`add_bounds` adds lower and/or upper constraints on the same grouped expression. Bounds accept
+scalars, column names, expressions or Series, evaluated against the required rows frame:
+
+```python
+bounds = grb(x).add_bounds(
+    model, factories, by="factory", lb="minimum", ub="capacity", coef="quantity", name="capacity"
+)
+```
+
+With `active="y_idx"`, the rows frame also holds the index of an activation variable. This creates
+`minimum * y <= sum(quantity * x) <= capacity * y`, moving the activation terms to the left:
+
+```python
+y = grb(factories).add_vars(model, by=("factory",), vtype="B", idx="y_idx")
+bounds = grb(x).add_bounds(
+    model, y, by="factory", lb="minimum", ub="capacity", active="y_idx", coef="quantity", name="capacity"
+)
+
+# Several variable families use the same source forms as add_constrs:
+polarobi.add_bounds(
+    model, [(x_dist, "quantity"), (x_stock, "quantity")], y,
+    by="factory", lb="minimum", ub="capacity", active="y_idx"
+)
+```
+
+This is a linear bound formulation, not an indicator constraint. With finite bounds and a binary
+activation, `y=0` forces the expression to zero; `y=1` applies the given bounds. Choose bounds that
+are valid for your model. A continuous activation variable is allowed and scales the bounds linearly.
+
+Omit `lb` or `ub` to create only the other side. Lower bounds at negative infinity and upper bounds
+at positive infinity are omitted. Null and NaN bounds are rejected before any constraint is added.
+Repeated keys in rows create separate bounds with their own activation indices, without combining
+activation terms across those rows. Empty expression rows are dropped by default, even if they have
+activation indices; use `drop_empty=False` to retain them.
+
+The return frame contains the original rows, `bound="lb"` or `bound="ub"`, and constraint indices
+`idx`. Lower constraints come first, then upper constraints, each in rows order. The `bound` column
+is reserved. String names become `capacity_lb[f1]` and `capacity_ub[f1]`; name expressions are used
+as given for each side. Pass `idx="..."` to rename the constraint index column.
+
+
 ## A Single Constraint
 
 `add_constr` sums every term into one constraint and returns a one-row frame with its `idx`. A global limit on air
