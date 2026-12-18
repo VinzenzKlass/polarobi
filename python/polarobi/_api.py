@@ -260,13 +260,20 @@ def set_objective(
     _sync(model)
     objective = gp.LinExpr()
     if terms.height:
-        indices = _indices(_column(terms, var, pl.Int32))
+        # Validate before casting: Polars truncates fractional floats when casting to integers.
+        indices = terms.get_column(var)
         if (
             indices.null_count()
+            or not (indices.dtype.is_integer() or indices.dtype.is_float())
             or (indices < 0).any()
             or (indices >= len(model._internal_vars)).any()
+            or (
+                indices.dtype.is_float()
+                and (not indices.is_finite().all() or (indices != indices.floor()).any())
+            )
         ):
             raise ValueError("objective variable indices must refer to variables in the model")
+        indices = _indices(indices)
         coefficients = _column(terms, coef, pl.Float64)
         objective.addTerms(coefficients.to_list(), handles(model, indices, kind="var"))
     model.setObjective(objective, gp.GRB.MAXIMIZE if sense == "max" else gp.GRB.MINIMIZE)
