@@ -3,6 +3,8 @@ The native constraint call on list columns that the public API never produces it
 lists, whose offsets do not start at zero, lists in several chunks, and malformed pairs.
 """
 
+from types import SimpleNamespace
+
 import gurobipy as gp
 import polars as pl
 import pytest
@@ -103,6 +105,23 @@ def test_handle_creation_failure(model: gp.Model, n: int, position: str) -> None
         model.update()
         assert model.NumVars == 3
     assert len(pool) == 3
+
+
+def test_standalone_registration_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    model = SimpleNamespace(_internal_vars=[0], _livevars=1, _cmodel=None)
+    cause = MemoryError("handle allocation")
+
+    class Handle:
+        def __init__(self, cmodel: object, index: int) -> None:
+            if index == 2:
+                raise cause
+
+    monkeypatch.setattr(gp, "Var", Handle)
+    with pytest.raises(ModelIntegrityError, match="discard the model") as error:
+        _handles.register(model, "var", 1, 2)
+    assert error.value.__cause__ is cause
+    assert model._internal_vars == [0]
+    assert model._livevars == 1
 
 
 @pytest.mark.parametrize("kind", ["var", "constr"])

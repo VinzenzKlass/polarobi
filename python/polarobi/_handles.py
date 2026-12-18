@@ -29,6 +29,11 @@ def added(model: Any, kind: Kind, count: int) -> None:
 
 def register(model: Any, kind: Kind, start: int, count: int) -> None:
     """Add handles for `count` new elements from index `start` to gurobipy's bookkeeping."""
-    handles = target(model, kind)
-    _native.register(handles["pool"], handles["cls"], model._cmodel, start, count)
+    try:
+        handles = target(model, kind)
+        _native.register(handles["pool"], handles["cls"], model._cmodel, start, count)
+    except Exception as exc:
+        raise _native.ModelIntegrityError(
+            "Gurobi modified the model but handle registration failed; discard the model"
+        ) from exc
     added(model, kind, count)

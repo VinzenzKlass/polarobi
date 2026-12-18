@@ -38,15 +38,18 @@ fn create<'py>(
     cmodel: &Bound<'py, PyAny>,
     start: usize,
     count: usize,
-) -> PyResult<Vec<Bound<'py, PyAny>>> {
-    (start..start + count)
-        .map(|i| cls.call1((cmodel, i)))
-        .collect()
+) -> PyResult<Bound<'py, PyList>> {
+    // Calling list() propagates allocation errors; PyList::new panics on allocation failure.
+    let list = cls.py().get_type::<PyList>();
+    let batch = list.call0()?.cast_into::<PyList>()?;
+    for i in start..start + count {
+        batch.append(cls.call1((cmodel, i))?)?;
+    }
+    Ok(batch)
 }
 
-fn append<'py>(pool: &Bound<'py, PyList>, handles: Vec<Bound<'py, PyAny>>) -> PyResult<()> {
+fn append<'py>(pool: &Bound<'py, PyList>, batch: Bound<'py, PyList>) -> PyResult<()> {
     let start = pool.len();
-    let batch = PyList::new(pool.py(), handles)?;
     pool.set_slice(start, start, &batch)
 }
 
