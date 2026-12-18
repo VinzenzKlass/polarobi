@@ -49,7 +49,16 @@ fn csr(repeat_every: Option<usize>, first_row: usize) -> Csr {
     let rows = NNZ / TERMS_PER_ROW;
     let mut rng = Lcg::new();
     let cbeg: Vec<usize> = (0..rows).map(|r| r * TERMS_PER_ROW).collect();
-    let mut cind: Vec<c_int> = (0..NNZ).map(|_| rng.next(WIDTH) as c_int).collect();
+    let mut cind = Vec::with_capacity(NNZ);
+    for _ in 0..rows {
+        let start = cind.len();
+        while cind.len() - start < TERMS_PER_ROW {
+            let v = rng.next(WIDTH) as c_int;
+            if !cind[start..].contains(&v) {
+                cind.push(v);
+            }
+        }
+    }
     if let Some(every) = repeat_every {
         for row in (first_row..rows).step_by(every) {
             cind[row * TERMS_PER_ROW + 1] = cind[row * TERMS_PER_ROW];
@@ -107,21 +116,29 @@ fn csr_in_order() -> Csr {
     let (cbeg, mut cind, cval) = csr(None, 0);
     for row in cind.chunks_mut(TERMS_PER_ROW) {
         row.sort_unstable();
-        // Draws that repeat within a row are spread out, keeping the row in order.
-        for i in 1..row.len() {
-            row[i] = row[i].max(row[i - 1] + 1);
-        }
-        let over = (row[row.len() - 1] - (WIDTH as c_int - 1)).max(0);
-        row.iter_mut().for_each(|v| *v -= over);
     }
     (cbeg, cind, cval)
 }
 
-#[divan::bench(args = ["no_repeats", "in_order", "repeats_throughout", "repeats_at_end_only"])]
+#[divan::bench(args = [4, 64, 65, 256, 1024])]
+fn bench_sparse_row(bencher: Bencher, terms: usize) {
+    let mut ind: Vec<_> = (0..terms as c_int).collect();
+    ind[0] = WIDTH as c_int - 1;
+    ind[terms - 1] = ind[0];
+    let val = vec![1.0; terms];
+    bencher.bench_local(|| merge_repeats(&[0], &ind, &val, WIDTH));
+}
+
+#[divan::bench(args = ["no_repeats", "in_order", "repeats_throughout", "repeats_at_end_only", "ordered_prefix"])]
 fn bench_merge_repeats(bencher: Bencher, case: &str) {
     let input = || match case {
         "no_repeats" => csr(None, 0),
         "in_order" => csr_in_order(),
+        "ordered_prefix" => {
+            let (beg, mut ind, val) = csr_in_order();
+            ind.swap(NNZ - 2, NNZ - 1);
+            (beg, ind, val)
+        }
         "repeats_throughout" => csr(Some(10), 0),
         _ => csr(Some(10), NNZ / TERMS_PER_ROW - 1000),
     };
