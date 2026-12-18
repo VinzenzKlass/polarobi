@@ -96,10 +96,6 @@ name in gurobipy would.
     Without `name`, variables get Gurobi's default names (`C0`, `C1`, ...). Names are copied to C as strings, so
     for very large models, leaving them out saves a little time and memory.
 
-??? warning "`pl.format` in polars 2.0.0"
-    In polars 2.0.0, `pl.format(...)` can panic on a string column that consists of several chunks and was filtered
-    before. `pl.concat_str` builds the same names and is not affected.
-
 
 ## Duplicate Keys
 
