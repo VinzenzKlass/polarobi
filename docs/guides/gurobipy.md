@@ -62,9 +62,9 @@ add_constr(
 
 !!! note "Pending elements"
     gurobipy updates models lazily: new elements have no index-based attributes until `update()` or `optimize()`.
-    polarobi follows the same rules. It does not call `model.update()` unless the model has pending deletions from
-    `model.remove(...)`, so it can add constraints over variables that await an update, while reading their attributes
-    needs an update first, exactly as with gurobipy.
+    polarobi can add constraints over pending variables, but reading their attributes requires an update.
+    It normally calls `model.update()` only for pending deletions from `model.remove(...)`.
+    `set_objective` also calls `model.update()` before validating coefficients, even without pending deletions.
 
 
 ## Removing Elements
