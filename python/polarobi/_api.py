@@ -199,10 +199,14 @@ def group_sum(
     term_sources: pl.DataFrame | Sequence[Source], by: Sequence[str], coef: IntoColumn, var: str
 ) -> pl.DataFrame:
     """Prepare cached term lists for the frame-backed grouped expression API."""
-    if isinstance(term_sources, pl.DataFrame):
+    if isinstance(term_sources, pl.DataFrame) and by:
         terms = term_sources
     else:
-        terms = _concat_sources(term_sources, by)
+        # Resolve selectors against the original frame before adding the synthetic key.
+        sources = (
+            ((term_sources, coef, var),) if isinstance(term_sources, pl.DataFrame) else term_sources
+        )
+        terms = _concat_sources(sources, by)
         var, coef = _ROW + "var", _ROW + "coef"
     if not by:
         terms = terms.with_columns(pl.lit(True).alias("__polarobi_all"))

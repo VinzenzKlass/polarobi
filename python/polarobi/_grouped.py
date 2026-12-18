@@ -52,7 +52,8 @@ class GroupedExpr:
             drop_empty=drop_empty,
             idx=idx,
         )
-        return added if self._by else added.drop(_all)
+        # A requested index with the synthetic key's name replaces that key and must be kept.
+        return added if self._by or idx == _all else added.drop(_all)
 
 
 def sum(
