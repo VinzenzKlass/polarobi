@@ -1,17 +1,23 @@
 # Cached term lists are inspected deliberately in the solver-independent tests.
 # pyright: reportPrivateUsage=false
 from collections.abc import Iterator, Sequence
+from dataclasses import replace
 from typing import cast
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import gurobipy as gp
 import polarobi
 import polars as pl
 import pytest
+from hypothesis import given
 from polarobi import GurobiFrame as grb
 from polarobi import _api, _handles, _native
+from polars.testing import assert_frame_equal, assert_series_equal
 
+from tests.harness import native as harness_native
+from tests.harness import strategies
 from tests.harness.compare import assert_identical
+from tests.harness.specs import AddConstrs
 
 
 @pytest.fixture
@@ -241,3 +247,31 @@ def test_cached_insertion_without_solver(monkeypatch: pytest.MonkeyPatch, drop_e
     assert sense.to_list() == [ord("<")] * added.height
     assert rhs.to_list() == ([1, 3, 4, 5] if drop_empty else [1, 2, 3, 4, 5])
     assert captured[0][0].equals(captured[1][0])
+
+
+@given(spec=strategies.add_constrs_specs(3))
+def test_harness_cached_route_without_solver(spec: AddConstrs) -> None:
+    """Both harness routes return identical frames and pass identical CSR inputs to Gurobi."""
+    results: list[pl.DataFrame] = []
+    with (
+        patch.object(_native, "add_constrs") as native,
+        patch.object(_handles, "target", return_value={}),
+        patch.object(_handles, "added"),
+    ):
+        for cached in (False, True):
+            model = Mock(spec=gp.Model)
+            model._has_pending_deletions.return_value = False
+            model._cmodel = object()
+            model._internal_vars = [None] * 3
+            model._constrs = []
+            results.append(
+                harness_native.add_constrs(cast(gp.Model, model), replace(spec, cached=cached))
+            )
+        assert_frame_equal(*results)
+        first, second = native.call_args_list
+        for left, right in zip(first.args[1:5], second.args[1:5], strict=True):
+            assert_series_equal(cast(pl.Series, left), cast(pl.Series, right))
+        if first.kwargs["names"] is None:
+            assert second.kwargs["names"] is None
+        else:
+            assert_series_equal(first.kwargs["names"], second.kwargs["names"])
